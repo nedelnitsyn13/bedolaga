@@ -138,6 +138,12 @@ async def test_instant_switch_allows_unowned_target(monkeypatch):
     sub = _source_sub()
     monkeypatch.setattr(tp, '_resolve_switch_subscription', AsyncMock(return_value=(sub, sub.id)))
 
+    # Апстрим добавил предварительный пересчёт учёта трафика ДО lock_user_for_pricing;
+    # в тесте он не нужен — подменяем, иначе на моке сессии падает guard-запрос.
+    import app.services.traffic_purchase_service as tps
+
+    monkeypatch.setattr(tps, 'prepare_user_tariff_switch', AsyncMock(return_value=(sub, None)))
+
     lookup = AsyncMock(return_value=None)  # тариф свободен
     monkeypatch.setattr(sub_crud, 'get_subscription_by_user_and_tariff', lookup)
 

@@ -50,6 +50,7 @@ from app.services.panel_sync.writer import (
     push_subscription,
     remove_companion_device,
     reset_companion_devices,
+    rotate_subscription_link,
     sync_companion_device_limit,
     write_companion_account,
 )
@@ -95,6 +96,7 @@ __all__ = [
     'reset_companion_devices',
     'resolve_panel_identity',
     'resolve_panel_user_tag',
+    'rotate_subscription_link',
     'should_create_panel_account',
     'stale_panel_expire_at',
     'sync_companion_device_limit',

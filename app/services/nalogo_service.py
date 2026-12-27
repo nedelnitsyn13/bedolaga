@@ -261,8 +261,7 @@ class NaloGoService:
 
         Args:
             payment_id: ID платежа
-            bot: экземпляр aiogram Bot — чтобы доставить созданный чек покупателю.
-                Без него чек будет создан в ФНС, но покупатель его не увидит.
+            bot: экземпляр aiogram Bot для уведомлений о созданном чеке.
 
         Returns:
             UUID созданного чека или None
@@ -310,9 +309,8 @@ class NaloGoService:
             await self.mark_pending_as_verified(payment_id, receipt_uuid, was_created=True)
             logger.info('Чек успешно создан после ручной проверки', payment_id=payment_id, receipt_uuid=receipt_uuid)
 
-            # Ручная пересылка была единственной веткой создания чека без
-            # доставки: чек уходил в ФНС, а покупатель не получал его ни по
-            # одному каналу. По 422-ФЗ чек обязан до него дойти.
+            # Ручная пересылка использует общую настройку доставки покупателю.
+            # Уведомление в админский топик отправляется независимо от неё.
             if bot is not None:
                 amount_kopeks = target_receipt.get('amount_kopeks')
                 if amount_kopeks is None:
@@ -897,8 +895,9 @@ async def send_nalogo_receipt_notifications(
     context_label: str | None = None,
     user_email: str | None = None,
 ) -> None:
-    """Отправляет ссылку на созданный чек NaloGO пользователю и дублирует её в
-    админский топик чеков (settings.ADMIN_NOTIFICATIONS_NALOG_TOPIC_ID).
+    """Отправляет чек NaloGO покупателю и дублирует его в админский топик чеков.
+
+    Отправка покупателю зависит от settings.NALOGO_SEND_RECEIPT_TO_USER.
 
     Используется из всех точек создания чека (YooKassa, отложенная очередь,
     гостевые покупки с лендинга), чтобы не дублировать логику отправки.
@@ -981,9 +980,7 @@ async def send_nalogo_receipt_notifications(
         """
         texts = texts or user_texts
         keyboard = types.InlineKeyboardMarkup(
-            inline_keyboard=[
-                [types.InlineKeyboardButton(text=texts.t('NALOGO_OPEN_RECEIPT', '🧾 Открыть чек'), url=receipt_url)]
-            ]
+            inline_keyboard=[[types.InlineKeyboardButton(text=texts.t('NALOGO_OPEN_RECEIPT'), url=receipt_url)]]
         )
         if receipt_file is not None:
             from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
@@ -1036,11 +1033,7 @@ async def send_nalogo_receipt_notifications(
             try:
                 file_delivered = await _deliver(
                     telegram_user_id,
-                    user_texts.t(
-                        'NALOGO_USER_RECEIPT',
-                        '🧾 <b>Чек по вашему платежу сформирован</b>\n\n💰 Сумма: {amount}\n\n'
-                        'Чек зарегистрирован в ФНС через сервис «Мой налог».',
-                    ).format(amount=amount_text),
+                    user_texts.t('NALOGO_USER_RECEIPT').format(amount=amount_text),
                 )
                 # Ссылка вместо файла — для клиента под VPN это не доставка:
                 # lknpd.nalog.ru у него не открывается (см. _download_receipt_file).
@@ -1117,8 +1110,10 @@ async def send_nalogo_receipt_notifications(
                 )
         return email_delivered
 
-    if not settings.NALOGO_SEND_RECEIPTS_TO_USERS:
-        logger.info('Отправка чеков клиентам выключена (NALOGO_SEND_RECEIPTS_TO_USERS)', receipt_uuid=receipt_uuid)
+    # Два выключателя: NALOGO_SEND_RECEIPTS_TO_USERS — свой, NALOGO_SEND_RECEIPT_TO_USER — из
+    # оригинала 5.4.0. Чеки клиенту не уйдут, если выключен любой из них.
+    if not (settings.NALOGO_SEND_RECEIPTS_TO_USERS and settings.NALOGO_SEND_RECEIPT_TO_USER):
+        logger.info('Отправка чеков клиентам выключена', receipt_uuid=receipt_uuid)
     elif settings.NALOGO_RECEIPT_EMAIL_FIRST:
         if not await _deliver_to_email():
             await _deliver_to_telegram()
@@ -1146,43 +1141,34 @@ async def send_nalogo_receipt_notifications(
 
         recipient_lines: list[str] = []
         if telegram_user_id:
-            recipient_lines.append(
-                admin_texts.t('NALOGO_RECIPIENT_ID', '🆔 Telegram ID: <code>{id}</code>').format(id=telegram_user_id)
-            )
+            recipient_lines.append(admin_texts.t('NALOGO_RECIPIENT_ID').format(id=telegram_user_id))
             if recipient_data:
                 full_name = ' '.join(filter(None, [recipient_data['first_name'], recipient_data['last_name']])).strip()
                 if full_name:
-                    recipient_lines.append(
-                        admin_texts.t('NALOGO_RECIPIENT_NAME', '📛 Имя: <code>{name}</code>').format(
-                            name=html_escape(full_name)
-                        )
-                    )
+                    recipient_lines.append(admin_texts.t('NALOGO_RECIPIENT_NAME').format(name=html_escape(full_name)))
                 if recipient_data['username']:
                     recipient_lines.append(
-                        admin_texts.t('NALOGO_RECIPIENT_USERNAME', '👤 Username: @{username}').format(
+                        admin_texts.t('NALOGO_RECIPIENT_USERNAME').format(
                             username=html_escape(recipient_data['username'])
                         )
                     )
                 if recipient_data['email']:
                     recipient_lines.append(
-                        admin_texts.t('NALOGO_RECIPIENT_EMAIL', '📧 Почта: <code>{email}</code>').format(
-                            email=html_escape(recipient_data['email'])
-                        )
+                        admin_texts.t('NALOGO_RECIPIENT_EMAIL').format(email=html_escape(recipient_data['email']))
                     )
         else:
-            recipient_lines.append(admin_texts.t('NALOGO_RECIPIENT_GUEST', '👤 Получатель: без Telegram (email/гость)'))
+            recipient_lines.append(admin_texts.t('NALOGO_RECIPIENT_GUEST'))
 
         recipient_block = '\n'.join(recipient_lines)
         if context_label == 'Источник: YooKassa':
-            context_label = admin_texts.t('NALOGO_SOURCE_YOOKASSA', 'Источник: YooKassa')
+            context_label = admin_texts.t('NALOGO_SOURCE_YOOKASSA')
         context_line = f'\nℹ️ {html_escape(context_label)}' if context_label else ''
         try:
             await _deliver(
                 chat_id,
-                admin_texts.t(
-                    'NALOGO_ADMIN_RECEIPT',
-                    '🧾 <b>Новый чек NaloGO создан</b>\n\n💰 Сумма: {amount}\n{recipient}{context}',
-                ).format(amount=amount_text, recipient=recipient_block, context=context_line),
+                admin_texts.t('NALOGO_ADMIN_RECEIPT').format(
+                    amount=amount_text, recipient=recipient_block, context=context_line
+                ),
                 thread_id=topic_id,
                 texts=admin_texts,
             )

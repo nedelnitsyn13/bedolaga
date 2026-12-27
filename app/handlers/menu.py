@@ -36,6 +36,7 @@ from app.services.faq_service import FaqService
 from app.services.main_menu_button_service import MainMenuButtonService
 from app.services.privacy_policy_service import PrivacyPolicyService
 from app.services.public_offer_service import PublicOfferService
+from app.services.remnawave_retry_queue import deliver_paid_change
 from app.services.subscription_checkout_service import (
     has_subscription_checkout_draft,
     should_offer_checkout_resume,
@@ -43,6 +44,7 @@ from app.services.subscription_checkout_service import (
 from app.services.support_settings_service import SupportSettingsService
 from app.services.user_cart_service import user_cart_service
 from app.utils.display_mode import is_visible_in_bot
+from app.utils.formatters import format_days_declension
 from app.utils.photo_message import edit_or_answer_photo
 from app.utils.pricing_utils import format_period_description
 from app.utils.promo_offer import (
@@ -139,42 +141,22 @@ def _build_group_discount_lines(group: PromoGroup, texts, language: str) -> list
     lines: list[str] = []
 
     if getattr(group, 'server_discount_percent', 0) > 0:
-        lines.append(
-            texts.t('PROMO_GROUP_DISCOUNT_SERVERS', '🌍 Серверы: {percent}%').format(
-                percent=group.server_discount_percent
-            )
-        )
+        lines.append(texts.t('PROMO_GROUP_DISCOUNT_SERVERS').format(percent=group.server_discount_percent))
 
     if getattr(group, 'traffic_discount_percent', 0) > 0:
-        lines.append(
-            texts.t('PROMO_GROUP_DISCOUNT_TRAFFIC', '📊 Трафик: {percent}%').format(
-                percent=group.traffic_discount_percent
-            )
-        )
+        lines.append(texts.t('PROMO_GROUP_DISCOUNT_TRAFFIC').format(percent=group.traffic_discount_percent))
 
     if getattr(group, 'device_discount_percent', 0) > 0:
-        lines.append(
-            texts.t('PROMO_GROUP_DISCOUNT_DEVICES', '📱 Доп. устройства: {percent}%').format(
-                percent=group.device_discount_percent
-            )
-        )
+        lines.append(texts.t('PROMO_GROUP_DISCOUNT_DEVICES').format(percent=group.device_discount_percent))
 
     period_discounts = _collect_period_discounts(group)
 
     if period_discounts:
-        lines.append(
-            texts.t(
-                'PROMO_GROUP_PERIOD_DISCOUNTS_HEADER',
-                '⏳ Скидки за длительный период:',
-            )
-        )
+        lines.append(texts.t('PROMO_GROUP_PERIOD_DISCOUNTS_HEADER'))
 
         for period_days, percent in period_discounts.items():
             lines.append(
-                texts.t(
-                    'PROMO_GROUP_PERIOD_DISCOUNT_ITEM',
-                    '{period} — {percent}%',
-                ).format(
+                texts.t('PROMO_GROUP_PERIOD_DISCOUNT_ITEM').format(
                     period=format_period_description(period_days, language),
                     percent=percent,
                 )
@@ -242,10 +224,7 @@ async def show_main_menu(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -277,10 +256,7 @@ async def handle_profile_unavailable(callback: types.CallbackQuery) -> None:
         texts = get_texts()
 
     await callback.answer(
-        texts.t(
-            'MENU_PROFILE_UNAVAILABLE',
-            '❗️ Личный кабинет пока недоступен. Попробуйте позже.',
-        ),
+        texts.t('MENU_PROFILE_UNAVAILABLE'),
         show_alert=True,
     )
 
@@ -290,10 +266,7 @@ async def show_service_rules(callback: types.CallbackQuery, db_user: User, db: A
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -304,7 +277,7 @@ async def show_service_rules(callback: types.CallbackQuery, db_user: User, db: A
 
     if not is_visible_in_bot(settings.SERVICE_RULES_DISPLAY_MODE):
         await callback.answer(
-            texts.t('INFO_SECTION_NOT_AVAILABLE', 'Раздел временно недоступен.'),
+            texts.t('INFO_SECTION_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -328,7 +301,7 @@ async def show_service_rules(callback: types.CallbackQuery, db_user: User, db: A
     total_pages = len(pages)
     current_page = min(raw_page, total_pages)
 
-    message_text = f'{texts.t("RULES_HEADER", "📋 <b>Правила сервиса</b>")}\n\n{pages[current_page - 1]}'
+    message_text = f'{texts.t("RULES_HEADER")}\n\n{pages[current_page - 1]}'
 
     keyboard_rows: list[list[types.InlineKeyboardButton]] = []
 
@@ -337,7 +310,7 @@ async def show_service_rules(callback: types.CallbackQuery, db_user: User, db: A
         if current_page > 1:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_PREV', '⬅️'),
+                    text=texts.t('PAGINATION_PREV'),
                     callback_data=f'menu_rules:{current_page - 1}',
                 )
             )
@@ -350,7 +323,7 @@ async def show_service_rules(callback: types.CallbackQuery, db_user: User, db: A
         if current_page < total_pages:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_NEXT', '➡️'),
+                    text=texts.t('PAGINATION_NEXT'),
                     callback_data=f'menu_rules:{current_page + 1}',
                 )
             )
@@ -374,18 +347,15 @@ async def show_info_menu(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
 
     texts = get_texts(db_user.language)
 
-    header = texts.t('MENU_INFO_HEADER', 'ℹ️ <b>Инфо</b>')
-    prompt = texts.t('MENU_INFO_PROMPT', 'Выберите раздел:')
+    header = texts.t('MENU_INFO_HEADER')
+    prompt = texts.t('MENU_INFO_PROMPT')
     caption = f'{header}\n\n{prompt}' if prompt else header
 
     privacy_enabled = is_visible_in_bot(
@@ -429,10 +399,7 @@ async def show_promo_groups_info(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -446,11 +413,8 @@ async def show_promo_groups_info(
     )
 
     if not promo_groups:
-        empty_text = texts.t(
-            'PROMO_GROUPS_INFO_EMPTY',
-            'Промогруппы с автовыдачей ещё не настроены.',
-        )
-        header = texts.t('PROMO_GROUPS_INFO_HEADER', '🎯 <b>Промогруппы</b>')
+        empty_text = texts.t('PROMO_GROUPS_INFO_EMPTY')
+        header = texts.t('PROMO_GROUPS_INFO_HEADER')
         message = f'{header}\n\n{empty_text}' if empty_text else header
 
         await callback.message.edit_text(
@@ -489,59 +453,37 @@ async def show_promo_groups_info(
         None,
     )
 
-    header = texts.t('PROMO_GROUPS_INFO_HEADER', '🎯 <b>Промогруппы</b>')
+    header = texts.t('PROMO_GROUPS_INFO_HEADER')
     lines: list[str] = [header, '']
 
-    spent_line = texts.t(
-        'PROMO_GROUPS_INFO_TOTAL_SPENT',
-        '💰 Потрачено в боте: {amount}',
-    ).format(amount=total_spent_text)
+    spent_line = texts.t('PROMO_GROUPS_INFO_TOTAL_SPENT').format(amount=total_spent_text)
     lines.append(spent_line)
 
     if current_group:
         lines.append(
-            texts.t(
-                'PROMO_GROUPS_INFO_CURRENT_LEVEL',
-                '🏆 Текущий уровень: {name}',
-            ).format(name=html.escape(current_group.name)),
+            texts.t('PROMO_GROUPS_INFO_CURRENT_LEVEL').format(name=html.escape(current_group.name)),
         )
     else:
-        lines.append(
-            texts.t(
-                'PROMO_GROUPS_INFO_NO_LEVEL',
-                '🏆 Текущий уровень: пока не получен',
-            )
-        )
+        lines.append(texts.t('PROMO_GROUPS_INFO_NO_LEVEL'))
 
     if next_group:
         remaining_kopeks = (next_group.auto_assign_total_spent_kopeks or 0) - total_spent_kopeks
         lines.append(
-            texts.t(
-                'PROMO_GROUPS_INFO_NEXT_LEVEL',
-                '📈 До уровня «{name}»: осталось {amount}',
-            ).format(
+            texts.t('PROMO_GROUPS_INFO_NEXT_LEVEL').format(
                 name=html.escape(next_group.name),
                 amount=_format_rubles(max(remaining_kopeks, 0)),
             )
         )
     else:
-        lines.append(
-            texts.t(
-                'PROMO_GROUPS_INFO_MAX_LEVEL',
-                '🏆 Вы уже получили максимальный уровень скидок!',
-            )
-        )
+        lines.append(texts.t('PROMO_GROUPS_INFO_MAX_LEVEL'))
 
-    lines.extend(['', texts.t('PROMO_GROUPS_INFO_LEVELS_HEADER', '📋 Уровни с автовыдачей:')])
+    lines.extend(['', texts.t('PROMO_GROUPS_INFO_LEVELS_HEADER')])
 
     for group in sorted_groups:
         threshold = group.auto_assign_total_spent_kopeks or 0
         status_icon = '✅' if total_spent_kopeks >= threshold else '🔒'
         lines.append(
-            texts.t(
-                'PROMO_GROUPS_INFO_LEVEL_LINE',
-                '{status} <b>{name}</b> — от {amount}',
-            ).format(
+            texts.t('PROMO_GROUPS_INFO_LEVEL_LINE').format(
                 status=status_icon,
                 name=html.escape(group.name),
                 amount=_format_rubles(threshold),
@@ -577,10 +519,7 @@ async def show_faq_pages(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -589,7 +528,7 @@ async def show_faq_pages(
 
     if not is_visible_in_bot(settings.FAQ_DISPLAY_MODE):
         await callback.answer(
-            texts.t('INFO_SECTION_NOT_AVAILABLE', 'Раздел временно недоступен.'),
+            texts.t('INFO_SECTION_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -597,20 +536,20 @@ async def show_faq_pages(
     pages = await FaqService.get_pages(db, db_user.language)
     if not pages:
         await callback.answer(
-            texts.t('FAQ_NOT_AVAILABLE', 'FAQ временно недоступен.'),
+            texts.t('FAQ_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
 
-    header = texts.t('FAQ_HEADER', '❓ <b>FAQ</b>')
-    prompt = texts.t('FAQ_PAGES_PROMPT', 'Выберите вопрос:')
+    header = texts.t('FAQ_HEADER')
+    prompt = texts.t('FAQ_PAGES_PROMPT')
     caption = f'{header}\n\n{prompt}' if prompt else header
 
     buttons: list[list[types.InlineKeyboardButton]] = []
     for index, page in enumerate(pages, start=1):
         raw_title = (page.title or '').strip()
         if not raw_title:
-            raw_title = texts.t('FAQ_PAGE_UNTITLED', 'Без названия')
+            raw_title = texts.t('FAQ_PAGE_UNTITLED')
         if len(raw_title) > 60:
             raw_title = f'{raw_title[:57]}...'
         buttons.append(
@@ -641,10 +580,7 @@ async def show_faq_page(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -653,7 +589,7 @@ async def show_faq_page(
 
     if not is_visible_in_bot(settings.FAQ_DISPLAY_MODE):
         await callback.answer(
-            texts.t('INFO_SECTION_NOT_AVAILABLE', 'Раздел временно недоступен.'),
+            texts.t('INFO_SECTION_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -684,7 +620,7 @@ async def show_faq_page(
 
     if not page or not page.is_active:
         await callback.answer(
-            texts.t('FAQ_PAGE_NOT_AVAILABLE', 'Эта страница FAQ недоступна.'),
+            texts.t('FAQ_PAGE_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -696,7 +632,7 @@ async def show_faq_page(
 
     if not content_pages:
         await callback.answer(
-            texts.t('FAQ_PAGE_EMPTY', 'Текст для этой страницы ещё не добавлен.'),
+            texts.t('FAQ_PAGE_EMPTY'),
             show_alert=True,
         )
         return
@@ -704,19 +640,16 @@ async def show_faq_page(
     total_pages = len(content_pages)
     current_page = max(1, min(requested_page, total_pages))
 
-    header = texts.t('FAQ_HEADER', '❓ <b>FAQ</b>')
-    title_template = texts.t('FAQ_PAGE_TITLE', '<b>{title}</b>')
+    header = texts.t('FAQ_HEADER')
+    title_template = texts.t('FAQ_PAGE_TITLE')
     page_title = (page.title or '').strip()
     if not page_title:
-        page_title = texts.t('FAQ_PAGE_UNTITLED', 'Без названия')
+        page_title = texts.t('FAQ_PAGE_UNTITLED')
     title_block = title_template.format(title=html.escape(page_title))
 
     body = content_pages[current_page - 1]
 
-    footer_template = texts.t(
-        'FAQ_PAGE_FOOTER',
-        'Страница {current} из {total}',
-    )
+    footer_template = texts.t('FAQ_PAGE_FOOTER')
     footer = ''
     if total_pages > 1 and footer_template:
         try:
@@ -739,7 +672,7 @@ async def show_faq_page(
         if current_page > 1:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_PREV', '⬅️'),
+                    text=texts.t('PAGINATION_PREV'),
                     callback_data=f'menu_faq_page:{page.id}:{current_page - 1}',
                 )
             )
@@ -754,7 +687,7 @@ async def show_faq_page(
         if current_page < total_pages:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_NEXT', '➡️'),
+                    text=texts.t('PAGINATION_NEXT'),
                     callback_data=f'menu_faq_page:{page.id}:{current_page + 1}',
                 )
             )
@@ -764,7 +697,7 @@ async def show_faq_page(
     keyboard_rows.append(
         [
             types.InlineKeyboardButton(
-                text=texts.t('FAQ_BACK_TO_LIST', '⬅️ К списку FAQ'),
+                text=texts.t('FAQ_BACK_TO_LIST'),
                 callback_data='menu_faq',
             )
         ]
@@ -788,10 +721,7 @@ async def show_privacy_policy(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -800,7 +730,7 @@ async def show_privacy_policy(
 
     if not is_visible_in_bot(settings.PRIVACY_POLICY_DISPLAY_MODE):
         await callback.answer(
-            texts.t('INFO_SECTION_NOT_AVAILABLE', 'Раздел временно недоступен.'),
+            texts.t('INFO_SECTION_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -818,10 +748,7 @@ async def show_privacy_policy(
 
     if not policy:
         await callback.answer(
-            texts.t(
-                'PRIVACY_POLICY_NOT_AVAILABLE',
-                'Политика конфиденциальности временно недоступна.',
-            ),
+            texts.t('PRIVACY_POLICY_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -830,10 +757,7 @@ async def show_privacy_policy(
 
     if not pages:
         await callback.answer(
-            texts.t(
-                'PRIVACY_POLICY_EMPTY_ALERT',
-                'Политика конфиденциальности ещё не заполнена.',
-            ),
+            texts.t('PRIVACY_POLICY_EMPTY_ALERT'),
             show_alert=True,
         )
         return
@@ -841,16 +765,10 @@ async def show_privacy_policy(
     total_pages = len(pages)
     current_page = min(raw_page, total_pages)
 
-    header = texts.t(
-        'PRIVACY_POLICY_HEADER',
-        '🛡️ <b>Политика конфиденциальности</b>',
-    )
+    header = texts.t('PRIVACY_POLICY_HEADER')
     body = pages[current_page - 1]
 
-    footer_template = texts.t(
-        'PRIVACY_POLICY_PAGE_INFO',
-        'Страница {current} из {total}',
-    )
+    footer_template = texts.t('PRIVACY_POLICY_PAGE_INFO')
     footer = ''
     if total_pages > 1 and footer_template:
         try:
@@ -871,7 +789,7 @@ async def show_privacy_policy(
         if current_page > 1:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_PREV', '⬅️'),
+                    text=texts.t('PAGINATION_PREV'),
                     callback_data=f'menu_privacy_policy:{current_page - 1}',
                 )
             )
@@ -886,7 +804,7 @@ async def show_privacy_policy(
         if current_page < total_pages:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_NEXT', '➡️'),
+                    text=texts.t('PAGINATION_NEXT'),
                     callback_data=f'menu_privacy_policy:{current_page + 1}',
                 )
             )
@@ -912,10 +830,7 @@ async def show_public_offer(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -924,7 +839,7 @@ async def show_public_offer(
 
     if not is_visible_in_bot(settings.PUBLIC_OFFER_DISPLAY_MODE):
         await callback.answer(
-            texts.t('INFO_SECTION_NOT_AVAILABLE', 'Раздел временно недоступен.'),
+            texts.t('INFO_SECTION_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -942,10 +857,7 @@ async def show_public_offer(
 
     if not offer:
         await callback.answer(
-            texts.t(
-                'PUBLIC_OFFER_NOT_AVAILABLE',
-                'Публичная оферта временно недоступна.',
-            ),
+            texts.t('PUBLIC_OFFER_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -954,10 +866,7 @@ async def show_public_offer(
 
     if not pages:
         await callback.answer(
-            texts.t(
-                'PUBLIC_OFFER_EMPTY_ALERT',
-                'Публичная оферта ещё не заполнена.',
-            ),
+            texts.t('PUBLIC_OFFER_EMPTY_ALERT'),
             show_alert=True,
         )
         return
@@ -965,16 +874,10 @@ async def show_public_offer(
     total_pages = len(pages)
     current_page = min(raw_page, total_pages)
 
-    header = texts.t(
-        'PUBLIC_OFFER_HEADER',
-        '📄 <b>Публичная оферта</b>',
-    )
+    header = texts.t('PUBLIC_OFFER_HEADER')
     body = pages[current_page - 1]
 
-    footer_template = texts.t(
-        'PUBLIC_OFFER_PAGE_INFO',
-        'Страница {current} из {total}',
-    )
+    footer_template = texts.t('PUBLIC_OFFER_PAGE_INFO')
     footer = ''
     if total_pages > 1 and footer_template:
         try:
@@ -995,7 +898,7 @@ async def show_public_offer(
         if current_page > 1:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_PREV', '⬅️'),
+                    text=texts.t('PAGINATION_PREV'),
                     callback_data=f'menu_public_offer:{current_page - 1}',
                 )
             )
@@ -1010,7 +913,7 @@ async def show_public_offer(
         if current_page < total_pages:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_NEXT', '➡️'),
+                    text=texts.t('PAGINATION_NEXT'),
                     callback_data=f'menu_public_offer:{current_page + 1}',
                 )
             )
@@ -1035,7 +938,7 @@ async def show_info_page(
     if db_user is None:
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t('USER_NOT_FOUND_ERROR', 'Ошибка: пользователь не найден.'),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -1063,7 +966,7 @@ async def show_info_page(
     page = await get_info_page_by_id(db, page_id)
     if not page or not page.is_active or not is_visible_in_bot(page.display_mode):
         await callback.answer(
-            texts.t('INFO_PAGE_NOT_AVAILABLE', 'Эта страница временно недоступна.'),
+            texts.t('INFO_PAGE_NOT_AVAILABLE'),
             show_alert=True,
         )
         return
@@ -1077,7 +980,7 @@ async def show_info_page(
     chunks = split_telegram_text(rendered, max_length=3500)
     if not chunks:
         await callback.answer(
-            texts.t('INFO_PAGE_EMPTY', 'Текст для этой страницы ещё не добавлен.'),
+            texts.t('INFO_PAGE_EMPTY'),
             show_alert=True,
         )
         return
@@ -1095,7 +998,7 @@ async def show_info_page(
         if current_part > 1:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_PREV', '⬅️'),
+                    text=texts.t('PAGINATION_PREV'),
                     callback_data=f'info_page:{page.id}:{current_part - 1}',
                 )
             )
@@ -1108,7 +1011,7 @@ async def show_info_page(
         if current_part < total_parts:
             nav_row.append(
                 types.InlineKeyboardButton(
-                    text=texts.t('PAGINATION_NEXT', '➡️'),
+                    text=texts.t('PAGINATION_NEXT'),
                     callback_data=f'info_page:{page.id}:{current_part + 1}',
                 )
             )
@@ -1133,10 +1036,7 @@ async def show_language_menu(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -1145,17 +1045,14 @@ async def show_language_menu(
 
     if not settings.is_language_selection_enabled():
         await callback.answer(
-            texts.t(
-                'LANGUAGE_SELECTION_DISABLED',
-                '⚙️ Выбор языка временно недоступен.',
-            ),
+            texts.t('LANGUAGE_SELECTION_DISABLED'),
             show_alert=True,
         )
         return
 
     await edit_or_answer_photo(
         callback=callback,
-        caption=texts.t('LANGUAGE_PROMPT', '🌐 Выберите язык интерфейса:'),
+        caption=texts.t('LANGUAGE_PROMPT'),
         keyboard=get_language_selection_keyboard(
             current_language=db_user.language,
             include_back=True,
@@ -1175,10 +1072,7 @@ async def process_language_change(
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -1187,10 +1081,7 @@ async def process_language_change(
 
     if not settings.is_language_selection_enabled():
         await callback.answer(
-            texts.t(
-                'LANGUAGE_SELECTION_DISABLED',
-                '⚙️ Выбор языка временно недоступен.',
-            ),
+            texts.t('LANGUAGE_SELECTION_DISABLED'),
             show_alert=True,
         )
         return
@@ -1217,7 +1108,7 @@ async def process_language_change(
             db,
             skip_callback_answer=True,
         )
-        await callback.answer(texts.t('LANGUAGE_SELECTED', '🌐 Язык интерфейса обновлен.'))
+        await callback.answer(texts.t('LANGUAGE_SELECTED'))
         return
 
     updated_user = await update_user(db, db_user, language=resolved_language)
@@ -1229,7 +1120,7 @@ async def process_language_change(
         db,
         skip_callback_answer=True,
     )
-    await callback.answer(texts.t('LANGUAGE_SELECTED', '🌐 Язык интерфейса обновлен.'))
+    await callback.answer(texts.t('LANGUAGE_SELECTED'))
 
 
 async def handle_back_to_menu(callback: types.CallbackQuery, state: FSMContext, db_user: User, db: AsyncSession):
@@ -1237,10 +1128,7 @@ async def handle_back_to_menu(callback: types.CallbackQuery, state: FSMContext, 
         # Пользователь не найден, используем язык по умолчанию
         texts = get_texts(settings.DEFAULT_LANGUAGE)
         await callback.answer(
-            texts.t(
-                'USER_NOT_FOUND_ERROR',
-                'Ошибка: пользователь не найден.',
-            ),
+            texts.t('USER_NOT_FOUND_ERROR'),
             show_alert=True,
         )
         return
@@ -1265,7 +1153,7 @@ async def handle_back_to_menu(callback: types.CallbackQuery, state: FSMContext, 
 def _get_subscription_status(user: User, texts, is_daily_tariff: bool = False) -> str:
     subscription = getattr(user, 'subscription', None)
     if not subscription:
-        return texts.t('SUB_STATUS_NONE', '❌ Отсутствует')
+        return texts.t('SUB_STATUS_NONE')
 
     current_time = datetime.now(UTC)
     actual_status = (subscription.actual_status or '').lower()
@@ -1276,19 +1164,16 @@ def _get_subscription_status(user: User, texts, is_daily_tariff: bool = False) -
     days_left = local_days_until(subscription.end_date, current_time)
 
     if actual_status == 'pending':
-        return texts.t('SUBSCRIPTION_NONE', '❌ Нет активной подписки')
+        return texts.t('SUBSCRIPTION_NONE')
 
     if actual_status == 'disabled':
-        return texts.t('SUB_STATUS_DISABLED', '⚫ Отключена')
+        return texts.t('SUB_STATUS_DISABLED')
 
     if actual_status == 'limited':
-        return texts.t('SUB_STATUS_LIMITED', '⚠️ Трафик исчерпан')
+        return texts.t('SUB_STATUS_LIMITED')
 
     if actual_status == 'expired':
-        return texts.t(
-            'SUB_STATUS_EXPIRED',
-            '🔴 Истекла\n📅 {end_date}',
-        ).format(end_date=end_date_text or '—')
+        return texts.t('SUB_STATUS_EXPIRED').format(end_date=end_date_text or '—')
 
     is_trial_subscription = getattr(subscription, 'is_trial', False)
 
@@ -1296,52 +1181,31 @@ def _get_subscription_status(user: User, texts, is_daily_tariff: bool = False) -
 
     if is_trial_like_status:
         if days_left > 1 and end_date_text:
-            return texts.t(
-                'SUB_STATUS_TRIAL_ACTIVE',
-                '🎁 Тестовая подписка\n📅 до {end_date} ({days} дн.)',
-            ).format(
+            return texts.t('SUB_STATUS_TRIAL_ACTIVE').format(
                 end_date=end_date_text,
                 days=days_left,
             )
         if days_left == 1:
-            return texts.t(
-                'SUB_STATUS_TRIAL_TOMORROW',
-                '🎁 Тестовая подписка\n⚠️ истекает завтра!',
-            )
-        return texts.t(
-            'SUB_STATUS_TRIAL_TODAY',
-            '🎁 Тестовая подписка\n⚠️ истекает сегодня!',
-        )
+            return texts.t('SUB_STATUS_TRIAL_TOMORROW')
+        return texts.t('SUB_STATUS_TRIAL_TODAY')
 
     if actual_status == 'active':
         # Для суточных тарифов не показываем предупреждение об истечении
         if is_daily_tariff:
-            return texts.t('SUB_STATUS_DAILY_ACTIVE', '💎 Активна')
+            return texts.t('SUB_STATUS_DAILY_ACTIVE')
 
         if days_left > 7 and end_date_text:
-            return texts.t(
-                'SUB_STATUS_ACTIVE_LONG',
-                '💎 Активна\n📅 до {end_date} ({days} дн.)',
-            ).format(
+            return texts.t('SUB_STATUS_ACTIVE_LONG').format(
                 end_date=end_date_text,
                 days=days_left,
             )
         if days_left > 1:
-            return texts.t(
-                'SUB_STATUS_ACTIVE_FEW_DAYS',
-                '💎 Активна\n⚠️ истекает через {days} дн.',
-            ).format(days=days_left)
+            return texts.t('SUB_STATUS_ACTIVE_FEW_DAYS').format(days=days_left)
         if days_left == 1:
-            return texts.t(
-                'SUB_STATUS_ACTIVE_TOMORROW',
-                '💎 Активна\n⚠️ истекает завтра!',
-            )
-        return texts.t(
-            'SUB_STATUS_ACTIVE_TODAY',
-            '💎 Активна\n⚠️ истекает сегодня!',
-        )
+            return texts.t('SUB_STATUS_ACTIVE_TOMORROW')
+        return texts.t('SUB_STATUS_ACTIVE_TODAY')
 
-    return texts.t('SUB_STATUS_UNKNOWN', '❓ Неизвестно')
+    return texts.t('SUB_STATUS_UNKNOWN')
 
 
 def _insert_random_message(base_text: str, random_message: str, action_prompt: str) -> str:
@@ -1370,7 +1234,7 @@ async def _get_multi_tariff_status(user, texts, db: AsyncSession) -> tuple[str, 
     subscriptions = [sub for sub in subscriptions if not getattr(sub, 'is_pending_trial', False)]
 
     if not subscriptions:
-        return texts.t('SUB_STATUS_NONE', '❌ Отсутствует'), ''
+        return texts.t('SUB_STATUS_NONE'), ''
 
     current_time = datetime.now(UTC)
     lines: list[str] = []
@@ -1417,7 +1281,7 @@ async def get_main_menu_text(user, texts, db: AsyncSession):
         )
 
         if tariff_info_block:
-            action_prompt_text = texts.t('MAIN_MENU_ACTION_PROMPT', 'Выберите действие:')
+            action_prompt_text = texts.t('MAIN_MENU_ACTION_PROMPT')
             if action_prompt_text in base_text:
                 base_text = base_text.replace(action_prompt_text, f'{tariff_info_block}\n\n{action_prompt_text}')
     else:
@@ -1444,11 +1308,11 @@ async def get_main_menu_text(user, texts, db: AsyncSession):
         )
 
         if tariff_info_block:
-            action_prompt_text = texts.t('MAIN_MENU_ACTION_PROMPT', 'Выберите действие:')
+            action_prompt_text = texts.t('MAIN_MENU_ACTION_PROMPT')
             if action_prompt_text in base_text:
                 base_text = base_text.replace(action_prompt_text, f'{tariff_info_block}\n\n{action_prompt_text}')
 
-    action_prompt = texts.t('MAIN_MENU_ACTION_PROMPT', 'Выберите действие:')
+    action_prompt = texts.t('MAIN_MENU_ACTION_PROMPT')
 
     info_sections: list[str] = []
 
@@ -1502,7 +1366,7 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
 
     from app.database.crud.server_squad import get_available_server_squads
     from app.database.crud.subscription import create_paid_subscription, get_subscription_by_user_id
-    from app.database.crud.transaction import create_transaction
+    from app.database.crud.transaction import create_transaction, emit_transaction_side_effects
     from app.database.crud.user import subtract_user_balance
     from app.database.models import PaymentMethod, TransactionType
     from app.services.subscription_renewal_service import SubscriptionRenewalService
@@ -1522,7 +1386,7 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
     # Если подписка активна — ничего не делаем
     if subscription and subscription.status == 'ACTIVE' and subscription.end_date > datetime.now(UTC):
         await callback.answer(
-            texts.t('SUBSCRIPTION_ALREADY_ACTIVE', '✅ Подписка уже активна!'),
+            texts.t('SUBSCRIPTION_ALREADY_ACTIVE'),
             show_alert=True,
         )
         return
@@ -1553,6 +1417,12 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
 
     balance = db_user.balance_kopeks
     available_periods = sorted(settings.get_available_subscription_periods(), reverse=True)
+    if subscription is not None and subscription.tariff_id and subscription.tariff is not None:
+        # Тарифная подписка продлевается только на периоды своего тарифа:
+        # остальные PricingEngine не оценивает (раньше они выходили «бесплатными»).
+        from app.services.tariff_period_validation import is_tariff_period_offered
+
+        available_periods = [p for p in available_periods if is_tariff_period_offered(subscription.tariff, p)]
 
     subscription_service = SubscriptionService()
 
@@ -1636,7 +1506,11 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
             await callback.answer(
                 texts.t(
                     'SUBSCRIPTION_QUICK_RENEWED',
-                ).format(days=best_period, amount=pricing.final_total // 100),
+                ).format(
+                    days=best_period,
+                    days_text=format_days_declension(best_period, texts.language),
+                    amount=pricing.final_total // 100,
+                ),
                 show_alert=True,
             )
         else:
@@ -1649,6 +1523,7 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
                 f'Активация подписки на {best_period} дней',
                 mark_as_paid_subscription=True,
                 consume_promo_offer=consume_promo,
+                commit=False,
             )
             if not success:
                 await callback.answer(texts.t('TARIFF_PURCHASE_INSUFFICIENT_FUNDS'), show_alert=True)
@@ -1659,27 +1534,46 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
                 db,
                 db_user.id,
                 best_period,
+                remember_purchase_period=True,
                 traffic_limit_gb=traffic_limit_gb,
                 device_limit=device_limit,
                 connected_squads=connected_squads,
                 update_server_counters=True,
+                commit=False,
             )
 
-            # Создать пользователя в RemnaWave
-            await subscription_service.create_remnawave_user(db, new_subscription)
-
-            # Создать транзакцию
-            await create_transaction(
+            # Списание, подписка и запись об оплате сохраняются вместе, до обращения к панели
+            description = f'Активация подписки на {best_period} дней'
+            transaction = await create_transaction(
                 db=db,
                 user_id=db_user.id,
                 type=TransactionType.SUBSCRIPTION_PAYMENT,
                 amount_kopeks=best_price,
-                description=f'Активация подписки на {best_period} дней',
+                description=description,
                 payment_method=PaymentMethod.BALANCE,
+                commit=False,
             )
+            await db.commit()
+            await emit_transaction_side_effects(
+                db,
+                transaction,
+                amount_kopeks=best_price,
+                user_id=db_user.id,
+                type=TransactionType.SUBSCRIPTION_PAYMENT,
+                payment_method=PaymentMethod.BALANCE,
+                description=description,
+            )
+            await db.refresh(new_subscription)
+            await db.refresh(db_user)
+
+            await deliver_paid_change(subscription_service, db, new_subscription, db_user, create=True)
 
             await callback.answer(
-                texts.t('SUBSCRIPTION_QUICK_ACTIVATED').format(days=best_period, amount=best_price // 100),
+                texts.t('SUBSCRIPTION_QUICK_ACTIVATED').format(
+                    days=best_period,
+                    days_text=format_days_declension(best_period, texts.language),
+                    amount=best_price // 100,
+                ),
                 show_alert=True,
             )
 
@@ -1688,7 +1582,7 @@ async def handle_activate_button(callback: types.CallbackQuery, db_user: User, d
         logger.error('Ошибка автоматической активации для', user_id_display=user_id_display, error=e)
         await db.rollback()
         await callback.answer(
-            texts.t('ACTIVATION_ERROR', '❌ Ошибка активации. Попробуйте позже.'),
+            texts.t('ACTIVATION_ERROR'),
             show_alert=True,
         )
 

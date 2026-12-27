@@ -159,5 +159,5 @@ def format_device_details_line(device: dict[str, Any], texts: Any) -> str:
         return app or ''
     date = format_local_datetime(last_seen, '%d.%m %H:%M')
     if app:
-        return texts.t('DEVICE_UPDATED_IN', 'Обновлено в {app} {date}').format(app=app, date=date)
-    return texts.t('DEVICE_UPDATED', 'Обновлено {date}').format(date=date)
+        return texts.t('DEVICE_UPDATED_IN').format(app=app, date=date)
+    return texts.t('DEVICE_UPDATED').format(date=date)

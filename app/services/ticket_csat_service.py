@@ -147,10 +147,7 @@ async def _send_bot_prompt(ticket_id: int, telegram_id: int, language: str) -> b
         logger.warning('CSAT: бот недоступен, опрос не отправлен', ticket_id=ticket_id)
         return False
     texts = get_texts(language)
-    text = texts.t(
-        'TICKET_CSAT_PROMPT',
-        '✅ Обращение #{ticket_id} закрыто.\n\nОцените, пожалуйста, работу поддержки:',
-    ).format(ticket_id=ticket_id)
+    text = texts.t('TICKET_CSAT_PROMPT').format(ticket_id=ticket_id)
     try:
         await bot.send_message(chat_id=telegram_id, text=text, reply_markup=build_rating_keyboard(ticket_id))
         return True

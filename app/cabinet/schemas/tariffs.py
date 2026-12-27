@@ -137,7 +137,9 @@ class TariffDetailResponse(BaseModel):
     # Свой тег панельного пользователя (побеждает общие TRIAL/PAID); None = общий
     panel_tag: str | None = None
     # Режим сброса трафика
-    traffic_reset_mode: str | None = None  # DAY, WEEK, MONTH, MONTH_ROLLING, NO_RESET, None = глобальная настройка
+    traffic_reset_mode: str | None = (
+        None  # DAY, WEEK, MONTH, MONTH_ROLLING, MONTH_PAID_PERIOD, NO_RESET, None = глобальная настройка
+    )
     # Внешний сквад RemnaWave
     external_squad_uuid: str | None = None
     # Показывать в подарках
@@ -211,7 +213,9 @@ class TariffCreateRequest(BaseModel):
     # Дни триала на тарифе; None = глобальный TRIAL_DURATION_DAYS
     trial_duration_days: int | None = Field(None, ge=1)
     # Режим сброса трафика
-    traffic_reset_mode: str | None = None  # DAY, WEEK, MONTH, MONTH_ROLLING, NO_RESET, None = глобальная настройка
+    traffic_reset_mode: str | None = (
+        None  # DAY, WEEK, MONTH, MONTH_ROLLING, MONTH_PAID_PERIOD, NO_RESET, None = глобальная настройка
+    )
     # Внешний сквад RemnaWave
     external_squad_uuid: str | None = Field(None, pattern=UUID_PATTERN)
     # Показывать в подарках
@@ -270,7 +274,9 @@ class TariffUpdateRequest(BaseModel):
     # Дни триала на тарифе; None = глобальный TRIAL_DURATION_DAYS
     trial_duration_days: int | None = Field(None, ge=1)
     # Режим сброса трафика
-    traffic_reset_mode: str | None = None  # DAY, WEEK, MONTH, MONTH_ROLLING, NO_RESET, None = глобальная настройка
+    traffic_reset_mode: str | None = (
+        None  # DAY, WEEK, MONTH, MONTH_ROLLING, MONTH_PAID_PERIOD, NO_RESET, None = глобальная настройка
+    )
     # Внешний сквад RemnaWave
     external_squad_uuid: str | None = Field(None, pattern=UUID_PATTERN)
     # Показывать в подарках
