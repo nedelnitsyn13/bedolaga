@@ -15,6 +15,7 @@ from sqlalchemy.orm import joinedload
 from app.config import settings
 from app.database.crud.tariff import get_tariff_by_id
 from app.database.models import Subscription, SubscriptionStatus, User
+from app.services.limited_squad_service import main_squads_only
 from app.services.panel_sync import patch_panel_squads
 
 
@@ -64,7 +65,7 @@ async def sync_tariff_squads_in_background(tariff_id: int, admin_id: int) -> Non
             if not subscriptions:
                 return
 
-            new_squads = tariff.allowed_squads or []
+            new_squads = main_squads_only(tariff.allowed_squads, tariff)
             ext_squad_uuid = tariff.external_squad_uuid
 
             from app.services.grace_access_runtime import update_panel_user_grace_safe

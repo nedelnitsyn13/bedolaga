@@ -464,6 +464,7 @@ class _RecordingApi(_FakeApi):
                 'external_squad_uuid': external_squad_uuid,
             }
         )
+        return {'activeInternalSquads': active_internal_squads}
 
 
 async def _create_subscription_for_enforcement(

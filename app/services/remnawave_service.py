@@ -1218,6 +1218,7 @@ class RemnaWaveService:
         """Переносит активных подписок с одного сквада на другой."""
 
         from app.services.grace_access_runtime import update_panel_user_grace_safe
+        from app.services.limited_squad_service import get_raw_limited_squad_uuids, main_squads_only
 
         if source_uuid == target_uuid:
             return {
@@ -1241,7 +1242,7 @@ class RemnaWaveService:
 
         subscription_query = (
             select(Subscription)
-            .options(selectinload(Subscription.user))
+            .options(selectinload(Subscription.user), selectinload(Subscription.tariff))
             .where(
                 Subscription.status.in_(
                     [
@@ -1291,7 +1292,12 @@ class RemnaWaveService:
                 api = await exit_stack.enter_async_context(self.get_api_client())
 
             for subscription in subscriptions:
-                current_squads = list(subscription.connected_squads or [])
+                if target_uuid in get_raw_limited_squad_uuids(subscription.tariff):
+                    # Массовый перенос MAIN не должен выдавать доступ мимо квоты.
+                    logger.warning('Нельзя перенести MAIN в LIMITED', subscription_id=subscription.id)
+                    panel_failed += 1
+                    continue
+                current_squads = main_squads_only(subscription.connected_squads, subscription.tariff)
                 if source_uuid not in current_squads:
                     continue
 

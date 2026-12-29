@@ -2998,6 +2998,8 @@ class Subscription(Base):
     # (см. миграцию 0125: изначальный дефолт True делал орфан-запрос
     # неотличимым от «вообще никогда не касалась новой архитектуры»).
     limited_traffic_used_gb = Column(Float, default=0.0, server_default='0')
+    # Начало текущего окна LIMITED (UTC) не зависит от продления основного тарифа.
+    limited_usage_start = Column(Date, nullable=True)
     limited_squad_active = Column(Boolean, default=False, server_default='false', nullable=False)
     # Платное «обновить трафик сейчас»: с этого момента LIMITED-пул считается
     # заново. Панель отдаёт расход только по датам, поэтому расход за день

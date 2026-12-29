@@ -149,6 +149,7 @@ class _Api:
 
     async def update_user(self, *, user_id, active_internal_squads, external_squad_uuid=None):
         self.update_calls.append(list(active_internal_squads))
+        return {'activeInternalSquads': active_internal_squads}
 
 
 async def _setup(db, *, used_gb: float, squad_active: bool = True):
@@ -235,3 +236,87 @@ async def test_apply_reset_zeroes_usage_and_returns_the_squad(monkeypatch) -> No
         assert subscription.limited_squad_active is True
         assert api.update_calls == [['main-squad', 'limited-squad']]
         assert pushed == [0.0]
+
+
+async def test_exhaustion_survives_renewal_and_decreasing_panel_statistics(monkeypatch):
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=0)
+        sub.connected_squads = ['main-squad', 'limited-squad', 'second-main']
+        sub.traffic_limit_gb = 120
+        sub.traffic_used_gb = 12.5
+        await db.commit()
+        api = _Api(used_bytes=50 * GB)
+        await limited_squad_service.process_limited_traffic(api, db, sub, tariff, user)
+        sub.start_date = datetime.now(UTC)
+        sub.end_date += timedelta(days=30)
+        sub.traffic_used_gb = 0
+        await db.commit()
+        api.used_bytes = 0
+        await limited_squad_service.process_limited_traffic(api, db, sub, tariff, user)
+        assert api.usage_calls[0] == api.usage_calls[1]
+        assert api.update_calls == [['main-squad', 'second-main']] * 2
+        assert sub.limited_traffic_used_gb == 50
+        assert not sub.limited_squad_active
+        assert sub.traffic_limit_gb == 120
+        assert sub.traffic_used_gb == 0
+
+
+async def test_limited_month_rollover_clears_previous_high_water_mark(monkeypatch):
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=55, squad_active=False)
+        sub.limited_usage_start = datetime.now(UTC).date().replace(day=1) - timedelta(days=1)
+        await db.commit()
+        api = _Api(used_bytes=GB)
+        await limited_squad_service.process_limited_traffic(api, db, sub, tariff, user)
+        assert sub.limited_traffic_used_gb == 1
+        assert sub.limited_squad_active
+        assert api.update_calls == [['main-squad', 'limited-squad']]
+
+
+async def test_missing_stats_close_only_metered_squad_until_valid_read(monkeypatch):
+    class MissingStats(_Api):
+        async def get_bandwidth_stats_nodes_usage(self, *args, **kwargs):
+            return {'nodes': []}
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=4)
+        failing = MissingStats(used_bytes=0)
+        await limited_squad_service.process_limited_traffic(failing, db, sub, tariff, user)
+        assert failing.update_calls == [['main-squad']]
+        assert sub.limited_traffic_used_gb == 4
+        assert not sub.limited_squad_active
+        api = _Api(used_bytes=5 * GB)
+        await limited_squad_service.process_limited_traffic(api, db, sub, tariff, user)
+        assert api.update_calls == [['main-squad', 'limited-squad']]
+
+
+async def test_cycle_reuses_stats_without_mixing_users_or_windows():
+    api = _Api(used_bytes=4 * GB)
+    batch = limited_squad_service.LimitedUsageBatch()
+    args = (api, ['limited-squad'])
+    assert await batch.used_bytes(*args, 77, '2026-10-01', '2026-10-05') == 4 * GB
+    assert await batch.used_bytes(*args, 78, '2026-10-01', '2026-10-05') == 0
+    assert len(api.usage_calls) == 1
+    await batch.used_bytes(*args, 77, '2026-10-03', '2026-10-05')
+    assert len(api.usage_calls) == 2
+
+
+async def test_unconfirmed_removal_retries_and_keeps_real_main_squads(monkeypatch):
+    class DelayedPanel(_Api):
+        async def get_user_by_id(self, user_id):
+            return {'activeInternalSquads': [{'uuid': 'main-live'}, {'uuid': 'limited-squad'}]}
+
+        async def update_user(self, **kwargs):
+            result = await super().update_user(**kwargs)
+            if len(self.update_calls) == 1:
+                return await self.get_user_by_id(kwargs['user_id'])
+            return result
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=50)
+        sub.connected_squads = ['limited-squad']
+        await db.commit()
+        api = DelayedPanel(used_bytes=51 * GB)
+        await limited_squad_service.process_limited_traffic(api, db, sub, tariff, user)
+        assert api.update_calls == [['main-live'], ['main-live']]
+        assert not sub.limited_squad_active

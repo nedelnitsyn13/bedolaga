@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from app.config import settings
 from app.database.models import SubscriptionStatus, UserStatus as OwnerStatus
 from app.external.remnawave_api import TrafficLimitStrategy, UserStatus
+from app.services.limited_squad_service import main_squads_only
 from app.services.panel_sync.expiry import panel_expire_at
 from app.services.panel_sync.liveness import is_subscription_expired, is_subscription_live
 from app.services.panel_sync.tags import resolve_panel_user_tag
@@ -239,7 +240,7 @@ def build_panel_payload(
             email=user.email,
             user_id=user.id,
         ),
-        active_internal_squads=tuple(getattr(subscription, 'connected_squads', None) or ()),
+        active_internal_squads=tuple(main_squads_only(getattr(subscription, 'connected_squads', None), tariff)),
         hwid_device_limit=resolve_hwid_device_limit_for_payload(subscription),
         external_squad_uuid=getattr(tariff, 'external_squad_uuid', None),
         # Вызывающий мог посчитать тег сам (тем же правилом); иначе берём его здесь —

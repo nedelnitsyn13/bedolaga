@@ -331,7 +331,7 @@ class Settings(BaseSettings):
     # LIMITED squad на основном Remnawave user (новая архитектура, параллельно
     # LIMITED_COMPANION_*) — интервал периодической проверки usage/enforcement,
     # см. app/services/limited_squad_service.py и limited_squad_monitoring_service.py.
-    LIMITED_SQUAD_CHECK_INTERVAL_MINUTES: int = 10
+    LIMITED_SQUAD_CHECK_INTERVAL_MINUTES: int = 1
     # Цена 1 ГБ лимитного трафика в копейках для кнопки «Обновить трафик»:
     # цена обновления = эта цена × лимит LIMITED-пула тарифа. 0 — цена берётся
     # из пакетов докупки трафика (TRAFFIC_TOPUP_PACKAGES_CONFIG).

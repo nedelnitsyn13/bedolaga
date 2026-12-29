@@ -360,3 +360,11 @@ def test_migrating_account_cannot_return_to_autonomous_panel_reset():
 
     with pytest.raises(AccountingConflict):
         build_panel_payload(_user(), _sub(traffic_accounting_mode='migrating'), multi_tariff=False, now=NOW)
+
+
+def test_main_sync_cannot_restore_exhausted_limited_squads():
+    tariff = SimpleNamespace(limited_squad_uuids=['limited'], limited_traffic_enabled=True)
+    sub = _sub(tariff=tariff, connected_squads=['main', 'limited'], limited_squad_active=False)
+    payload = build_panel_payload(_user(), sub, multi_tariff=True, now=NOW)
+    assert payload.update_kwargs(user_id=7)['active_internal_squads'] == ['main']
+    assert payload.create_kwargs()['active_internal_squads'] == ['main']

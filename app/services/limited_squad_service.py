@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from time import monotonic
 
 import aiohttp
 import structlog
@@ -64,6 +65,12 @@ def get_raw_limited_squad_uuids(tariff: Tariff | None) -> list[str]:
     """
     raw = getattr(tariff, 'limited_squad_uuids', None) or []
     return [str(squad_uuid) for squad_uuid in raw if squad_uuid]
+
+
+def main_squads_only(squads, tariff: Tariff | None) -> list[str]:
+    """LIMITED выдаёт только контроллер квоты, даже если UUID попал в обычные серверы."""
+    limited = set(get_raw_limited_squad_uuids(tariff))
+    return [uuid for uuid in squads or () if uuid not in limited]
 
 
 async def get_limited_squad_uuids_for_subscription(db: AsyncSession, subscription: Subscription) -> list[str]:
@@ -129,14 +136,17 @@ def next_limited_reset_at(now: datetime) -> datetime:
 def limited_usage_window(subscription: Subscription, now: datetime) -> tuple[date, int]:
     """С какой даты считать usage LIMITED-пула и сколько байт из неё вычесть.
 
-    Окно начинается с позднейшего из: 1-го числа месяца, даты начала
-    подписки, даты платного обновления в этом месяце. Обновление внутри дня
+    Начало фиксируется при первом замере и не сдвигается при продлении MAIN.
+    Новый месяц и платный сброс открывают следующее окно. Обновление внутри дня
     приходит с ``offset``: панель отдаёт расход за целые даты, и трафик того
     же дня до обновления клиент уже израсходовал.
     """
+    anchor = getattr(subscription, 'limited_usage_start', None)
     started = subscription.start_date or subscription.created_at
     start = month_start(now)
-    if started is not None:
+    if anchor is not None:
+        start = max(start, anchor)
+    elif started is not None:
         start = max(start, _as_utc(started).astimezone(UTC).date())
 
     reset_at = getattr(subscription, 'limited_traffic_reset_at', None)
@@ -200,6 +210,7 @@ async def apply_limited_traffic_reset(
 ) -> None:
     """Обнулить LIMITED-пул с этого момента и вернуть доступ, если он был снят."""
     subscription.limited_traffic_reset_at = datetime.now(UTC)
+    subscription.limited_usage_start = subscription.limited_traffic_reset_at.date()
     subscription.limited_traffic_reset_offset_bytes = max(0, int(baseline_bytes))
     subscription.limited_traffic_used_gb = 0.0
     await db.flush((subscription,))
@@ -406,7 +417,9 @@ async def resolve_limited_node_uuids(api, squad_uuids: list[str]) -> list[str]:
                 squad_uuid=squad_uuid,
                 error=error,
             )
-            continue
+            return []
+        if not nodes:
+            return []
         for node in nodes:
             if node.uuid not in seen:
                 seen.add(node.uuid)
@@ -428,27 +441,65 @@ async def fetch_limited_used_bytes(
     превышение лимита, из-за временного сбоя панели (fail open).
     """
     if not node_uuids:
-        return 0
+        return None
+    totals = await _pool_totals(api, node_uuids, start_date, end_date)
+    return None if totals is None else totals.get(panel_user_id, 0)
+
+
+async def _pool_totals(api, node_uuids: list[str], start: str, end: str) -> dict[int, int] | None:
     try:
-        usage = await api.get_bandwidth_stats_nodes_usage(node_uuids, start_date, end_date)
+        usage = await api.get_bandwidth_stats_nodes_usage(node_uuids, start, end)
+        remaining = set(node_uuids)
+        totals: dict[int, int] = {}
+        for node in usage['nodes']:
+            remaining.remove(node['uuid'])
+            for row in node['users']:
+                uid = int(row['id'])
+                amount = int(row['totalBytes'])
+                if amount < 0:
+                    raise ValueError('Negative LIMITED usage')
+                totals[uid] = totals.get(uid, 0) + amount
+        if remaining:
+            raise ValueError('Incomplete LIMITED node statistics')
+        return totals
     except Exception as error:
-        logger.warning(
-            '⚠️ Не удалось получить usage LIMITED-нод',
-            panel_user_id=panel_user_id,
-            error=error,
-        )
+        logger.warning('Не удалось получить полную статистику LIMITED', error=error)
         return None
 
-    total_bytes = 0
-    for node_entry in usage.get('nodes') or []:
-        for user_entry in node_entry.get('users') or []:
-            if user_entry.get('id') == panel_user_id:
-                total_bytes += int(user_entry.get('totalBytes') or 0)
-    return total_bytes
+
+class LimitedUsageBatch:
+    """Общий снимок на один проход. Панель отдаёт всех пользователей пула сразу."""
+
+    def __init__(self) -> None:
+        self._nodes: dict[tuple[str, ...], list[str]] = {}
+        self._totals: dict[tuple[tuple[str, ...], str, str], tuple[float, dict[int, int]]] = {}
+
+    async def used_bytes(self, api, squads: list[str], uid: int, start: str, end: str) -> int | None:
+        pool = tuple(sorted(squads))
+        if pool not in self._nodes:
+            nodes = await resolve_limited_node_uuids(api, squads)
+            if not nodes:
+                return None
+            self._nodes[pool] = nodes
+        key = (pool, start, end)
+        snapshot = self._totals.get(key)
+        if snapshot is None or monotonic() - snapshot[0] >= 30:
+            totals = await _pool_totals(api, self._nodes[pool], start, end)
+            if totals is None:
+                return None
+            snapshot = (monotonic(), totals)
+            self._totals[key] = snapshot
+        return snapshot[1].get(uid, 0)
 
 
 async def refresh_limited_traffic_usage(
-    api, db: AsyncSession, subscription: Subscription, tariff: Tariff | None, user
+    api,
+    db: AsyncSession,
+    subscription: Subscription,
+    tariff: Tariff | None,
+    user,
+    *,
+    batch: LimitedUsageBatch | None = None,
 ) -> float | None:
     """Пересчитывает и сохраняет ``subscription.limited_traffic_used_gb``.
 
@@ -465,23 +516,33 @@ async def refresh_limited_traffic_usage(
     if not panel_user_id:
         return None
 
-    node_uuids = await resolve_limited_node_uuids(api, squad_uuids)
-    if not node_uuids:
-        return None
-
     now = datetime.now(UTC)
     window_start, offset_bytes = limited_usage_window(subscription, now)
-    used_bytes = await fetch_limited_used_bytes(
-        api,
-        panel_user_id,
-        node_uuids,
-        window_start.strftime('%Y-%m-%d'),
-        now.strftime('%Y-%m-%d'),
+    used_bytes = await (batch or LimitedUsageBatch()).used_bytes(
+        api, squad_uuids, panel_user_id, window_start.isoformat(), now.date().isoformat()
     )
     if used_bytes is None:
         return None
     used_gb = max(0, used_bytes - offset_bytes) / GB_IN_BYTES
 
+    # При продлении и запоздалой статистике расход не убывает. Только новый
+    # месяц или явный сброс LIMITED открывает новое окно.
+    await db.refresh(
+        subscription,
+        [
+            'limited_usage_start',
+            'limited_traffic_used_gb',
+            'limited_traffic_reset_at',
+            'limited_traffic_reset_offset_bytes',
+        ],
+        with_for_update=True,
+    )
+    if limited_usage_window(subscription, datetime.now(UTC)) != (window_start, offset_bytes):
+        await db.commit()
+        return None
+    if subscription.limited_usage_start is None or subscription.limited_usage_start >= month_start(now):
+        used_gb = max(used_gb, subscription.limited_traffic_used_gb or 0.0)
+    subscription.limited_usage_start = window_start
     subscription.limited_traffic_used_gb = used_gb
     await db.flush((subscription,))
     await db.commit()
@@ -542,8 +603,44 @@ async def push_limited_traffic_usage(
         )
 
 
+async def _apply_limited_membership(api, subscription, tariff, panel_user_id: int, *, active: bool) -> bool:
+    """Повторить неподтверждённое снятие, не отмечая его выполненным в БД."""
+    from app.services.panel_sync import patch_panel_squads, read_panel_user
+
+    limited = get_raw_limited_squad_uuids(tariff)
+    main = main_squads_only(subscription.connected_squads, tariff)
+    attempts = 1 if active else 2
+    for attempt in range(attempts):
+        try:
+            if not main:
+                # Пустой локальный список не даёт разрешения снять основные серверы.
+                current = await api.get_user_by_id(panel_user_id)
+                if current is None:
+                    raise RuntimeError('Panel account unavailable')
+                main = main_squads_only(read_panel_user(current).squads, tariff)
+            target = main + limited if active else main
+            updated = await patch_panel_squads(
+                api,
+                user_id=panel_user_id,
+                squads=target,
+                external_squad_uuid=getattr(tariff, 'external_squad_uuid', None),
+            )
+            if updated is not None and set(read_panel_user(updated).squads) == set(target):
+                return True
+            raise RuntimeError('Panel did not confirm the requested squads')
+        except Exception as error:
+            logger.warning(
+                'Не подтверждено изменение LIMITED squad',
+                subscription_id=subscription.id,
+                active=active,
+                attempt=attempt + 1,
+                error=error,
+            )
+    return False
+
+
 async def sync_limited_squad_state(
-    api, db: AsyncSession, subscription: Subscription, tariff: Tariff | None, user
+    api, db: AsyncSession, subscription: Subscription, tariff: Tariff | None, user, *, usage_confirmed: bool = True
 ) -> bool | None:
     """Снимает/возвращает LIMITED squad на ``activeInternalSquads`` ОСНОВНОГО юзера.
 
@@ -577,36 +674,27 @@ async def sync_limited_squad_state(
     if not panel_user_id:
         return None
 
+    # Сериализуем PATCH разных циклов и докупок. Пока читали статистику,
+    # другая сессия могла исчерпать квоту или сменить тариф.
+    await db.refresh(
+        subscription,
+        ['tariff_id', 'remnawave_id', 'connected_squads', 'limited_squad_active', 'limited_traffic_used_gb'],
+        with_for_update=True,
+    )
+    if subscription.tariff_id != tariff.id or resolve_main_panel_user_id(subscription, user) != panel_user_id:
+        await db.commit()
+        return None
+
     effective_limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
     used_gb = subscription.limited_traffic_used_gb or 0.0
 
     # 0 = безлимит (условность, унаследованная от companion-версии — база
     # тарифа 0 означает «лимит не задан», а не «доступ закрыт»).
-    should_be_active = effective_limit_gb <= 0 or used_gb < effective_limit_gb
+    should_be_active = effective_limit_gb <= 0 or (usage_confirmed and used_gb < effective_limit_gb)
 
     previously_active = bool(subscription.limited_squad_active)
-    main_squads = list(getattr(subscription, 'connected_squads', None) or [])
-    target_squads = main_squads + squad_uuids if should_be_active else main_squads
-
-    try:
-        # Запись в панель только через panel_sync (см. patch_panel_squads) —
-        # см. tests/services/panel_sync/test_no_bypass.py. external_squad_uuid
-        # передаём текущий тарифный, чтобы не сбросить его этим узким PATCH'ем.
-        from app.services.panel_sync import patch_panel_squads
-
-        await patch_panel_squads(
-            api,
-            user_id=panel_user_id,
-            squads=target_squads,
-            external_squad_uuid=getattr(tariff, 'external_squad_uuid', None),
-        )
-    except Exception as error:
-        logger.warning(
-            '⚠️ Не удалось переключить LIMITED squad',
-            subscription_id=subscription.id,
-            should_be_active=should_be_active,
-            error=error,
-        )
+    if not await _apply_limited_membership(api, subscription, tariff, panel_user_id, active=should_be_active):
+        await db.commit()
         return None
 
     subscription.limited_squad_active = should_be_active
@@ -624,7 +712,13 @@ async def sync_limited_squad_state(
 
 
 async def process_limited_traffic(
-    api, db: AsyncSession, subscription: Subscription, tariff: Tariff | None, user
+    api,
+    db: AsyncSession,
+    subscription: Subscription,
+    tariff: Tariff | None,
+    user,
+    *,
+    batch: LimitedUsageBatch | None = None,
 ) -> None:
     """Один цикл для подписки: обновить usage, затем при необходимости
     переключить LIMITED squad. Точка входа для периодической enforcement-джобы.
@@ -632,8 +726,9 @@ async def process_limited_traffic(
     Best-effort — ошибки здесь не должны ронять весь цикл мониторинга других
     подписок, вызывающий код оборачивает per-subscription try/except.
     """
-    await refresh_limited_traffic_usage(api, db, subscription, tariff, user)
-    await sync_limited_squad_state(api, db, subscription, tariff, user)
+    measured = await refresh_limited_traffic_usage(api, db, subscription, tariff, user, batch=batch)
+    # При недоступной статистике закрываем только лимитный пул до следующего замера.
+    await sync_limited_squad_state(api, db, subscription, tariff, user, usage_confirmed=measured is not None)
 
     limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
     await push_limited_traffic_usage(
@@ -678,24 +773,7 @@ async def deactivate_orphaned_limited_squad(
     if not panel_user_id:
         return None
 
-    main_squads = list(getattr(subscription, 'connected_squads', None) or [])
-
-    try:
-        # Запись в панель только через panel_sync — см. sync_limited_squad_state.
-        from app.services.panel_sync import patch_panel_squads
-
-        await patch_panel_squads(
-            api,
-            user_id=panel_user_id,
-            squads=main_squads,
-            external_squad_uuid=getattr(tariff, 'external_squad_uuid', None),
-        )
-    except Exception as error:
-        logger.warning(
-            '⚠️ Не удалось снять LIMITED squad с подписки выключенного тарифа',
-            subscription_id=subscription.id,
-            error=error,
-        )
+    if not await _apply_limited_membership(api, subscription, tariff, panel_user_id, active=False):
         return None
 
     subscription.limited_squad_active = False

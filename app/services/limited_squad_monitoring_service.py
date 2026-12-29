@@ -26,6 +26,7 @@ from app.config import settings
 from app.database.database import AsyncSessionLocal
 from app.database.models import Subscription, SubscriptionStatus, Tariff
 from app.services.limited_squad_service import (
+    LimitedUsageBatch,
     deactivate_orphaned_limited_squad,
     is_limited_traffic_enabled,
     process_limited_traffic,
@@ -94,12 +95,14 @@ class LimitedSquadMonitoringService:
 
     async def start_monitoring(self) -> None:
         interval_seconds = max(60, settings.LIMITED_SQUAD_CHECK_INTERVAL_MINUTES * 60)
+        loop = asyncio.get_running_loop()
         while True:
+            started = loop.time()
             try:
                 await self._run_cycle()
             except Exception as error:
                 logger.error('Ошибка цикла мониторинга LIMITED squad', error=error, exc_info=True)
-            await asyncio.sleep(interval_seconds)
+            await asyncio.sleep(max(1, interval_seconds - (loop.time() - started)))
 
     async def _run_cycle(self) -> None:
         async with AsyncSessionLocal() as db:
@@ -115,13 +118,14 @@ class LimitedSquadMonitoringService:
             processed = 0
             errors = 0
             async with service.get_api_client() as api:
+                batch = LimitedUsageBatch()
                 for subscription in subscriptions:
                     tariff = subscription.tariff
                     user = subscription.user
                     if not is_limited_traffic_enabled(tariff) or not user:
                         continue
                     try:
-                        await process_limited_traffic(api, db, subscription, tariff, user)
+                        await process_limited_traffic(api, db, subscription, tariff, user, batch=batch)
                         processed += 1
                     except Exception as error:
                         errors += 1

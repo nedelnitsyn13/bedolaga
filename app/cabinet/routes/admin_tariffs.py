@@ -22,6 +22,7 @@ from app.database.crud.tariff import (
     update_tariff,
 )
 from app.database.models import PromoGroup, Subscription, SubscriptionStatus, Tariff, Transaction, TransactionType, User
+from app.services.limited_squad_service import main_squads_only
 from app.services.panel_sync import patch_panel_squads
 from app.services.tariff_squad_sync import sync_tariff_squads_in_background
 
@@ -715,7 +716,7 @@ async def sync_tariff_squads(
             skipped_count=0,
         )
 
-    new_squads = tariff.allowed_squads or []
+    new_squads = main_squads_only(tariff.allowed_squads, tariff)
     # None means "clear external squad" — intentional when tariff has none
     ext_squad_uuid = tariff.external_squad_uuid
 
