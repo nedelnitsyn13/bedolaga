@@ -3000,6 +3000,9 @@ class Subscription(Base):
     limited_traffic_used_gb = Column(Float, default=0.0, server_default='0')
     # Начало текущего окна LIMITED (UTC) не зависит от продления основного тарифа.
     limited_usage_start = Column(Date, nullable=True)
+    # Максимумы по узлам с начала окна и часть расхода, покрытая пакетами.
+    limited_node_bytes = Column(JSON, nullable=True)
+    limited_package_used_bytes = Column(BigInteger, nullable=True)
     limited_squad_active = Column(Boolean, default=False, server_default='false', nullable=False)
     # Платное «обновить трафик сейчас»: с этого момента LIMITED-пул считается
     # заново. Панель отдаёт расход только по датам, поэтому расход за день
@@ -3473,6 +3476,8 @@ class LimitedCompanionTrafficPurchase(Base):
     id = Column(Integer, primary_key=True, index=True)
     subscription_id = Column(Integer, ForeignKey('subscriptions.id', ondelete='CASCADE'), nullable=False)
 
+    limited_cart_revision = Column(String(64), nullable=True, unique=True)
+    spent_bytes = Column(BigInteger, nullable=False, default=0, server_default='0')
     traffic_gb = Column(Integer, nullable=False)  # Количество ГБ в покупке
     expires_at = Column(AwareDateTime(), nullable=False, index=True)  # Дата истечения (покупка + 30 дней)
 

@@ -152,8 +152,8 @@ class LimitedCompanionTrafficResponse(BaseModel):
     available: bool
     used_gb: float = 0.0
     base_limit_gb: int = 0
-    purchased_gb: int = 0
-    total_limit_gb: int = 0
+    purchased_gb: float = 0
+    total_limit_gb: float = 0
     used_percent: float = 0.0
     # Следующий автоматический сброс пула — 1-е число следующего месяца.
     next_reset_at: datetime | None = None

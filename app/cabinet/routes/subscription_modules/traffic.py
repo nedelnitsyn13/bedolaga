@@ -39,11 +39,12 @@ from app.database.models import TransactionType, User
 from app.services.limited_squad_service import (
     LIMITED_RESET_CHARGE_FAILED,
     LIMITED_RESET_PANEL_UNAVAILABLE,
-    add_limited_traffic_purchase,
+    charge_limited_package,
     get_active_limited_traffic_purchases_gb,
     get_effective_limited_traffic_limit_gb,
     get_limited_base_traffic_gb,
     is_limited_traffic_enabled,
+    limited_display_usage,
     limited_reset_quote,
     next_limited_reset_at,
     perform_paid_limited_reset,
@@ -953,7 +954,7 @@ async def _limited_squad_response(
     base_gb = get_limited_base_traffic_gb(tariff)
     purchased_gb = await get_active_limited_traffic_purchases_gb(db, subscription)
     total_limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
-    used_gb = subscription.limited_traffic_used_gb or 0.0
+    used_gb = limited_display_usage(subscription, tariff)
     used_percent = round(min(100.0, (used_gb / total_limit_gb) * 100), 1) if total_limit_gb > 0 else 0.0
     reset_price, reset_base_price, reset_discount = limited_reset_quote(user, tariff)
     return LimitedCompanionTrafficResponse(
@@ -1127,6 +1128,7 @@ async def purchase_limited_companion_traffic(
         # the cart-notification path once the balance lands.
         cart_data = {
             'cart_mode': 'add_traffic_limited',
+            'limited_tariff_id': subscription.tariff_id if is_new_arch else None,
             'subscription_id': subscription.id,
             'traffic_gb': request.gb,
             'price_kopeks': final_price,
@@ -1162,12 +1164,9 @@ async def purchase_limited_companion_traffic(
     if traffic_discount_percent > 0:
         description += f' (скидка {traffic_discount_percent}%)'
 
-    success = await subtract_user_balance(db, user, final_price, description)
-    if not success:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail='Failed to charge balance')
-
     if is_new_arch:
-        await add_limited_traffic_purchase(db, subscription, request.gb)
+        if not await charge_limited_package(db, user, subscription, tariff, request.gb, final_price, description):
+            raise HTTPException(status_code=409, detail='Subscription or balance changed')
         try:
             service = RemnaWaveService()
             if service.is_configured:
@@ -1182,6 +1181,8 @@ async def purchase_limited_companion_traffic(
                 error=error,
             )
     else:
+        if not await subtract_user_balance(db, user, final_price, description):
+            raise HTTPException(status_code=500, detail='Failed to charge balance')
         await add_limited_companion_traffic(db, subscription, request.gb)
 
         subscription_service = SubscriptionService()
@@ -1192,13 +1193,13 @@ async def purchase_limited_companion_traffic(
                 subscription_id=subscription.id,
             )
 
-    await create_transaction(
-        db=db,
-        user_id=user.id,
-        type=TransactionType.SUBSCRIPTION_PAYMENT,
-        amount_kopeks=final_price,
-        description=description,
-    )
+        await create_transaction(
+            db=db,
+            user_id=user.id,
+            type=TransactionType.SUBSCRIPTION_PAYMENT,
+            amount_kopeks=final_price,
+            description=description,
+        )
 
     await db.refresh(user)
     await db.refresh(subscription)
@@ -1249,6 +1250,8 @@ async def save_limited_companion_traffic_cart(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='У вас нет активной подписки')
 
     tariff = getattr(subscription, 'tariff', None)
+    if is_limited_traffic_enabled(tariff) and not get_limited_base_traffic_gb(tariff):
+        raise HTTPException(status_code=400, detail='Unlimited traffic')
     if not is_limited_traffic_enabled(tariff) and (
         not settings.is_limited_companion_enabled() or not subscription.limited_companion_remnawave_id
     ):
@@ -1274,6 +1277,7 @@ async def save_limited_companion_traffic_cart(
 
     cart_data = {
         'cart_mode': 'add_traffic_limited',
+        'limited_tariff_id': subscription.tariff_id if is_limited_traffic_enabled(tariff) else None,
         'subscription_id': subscription.id,
         'traffic_gb': request.gb,
         'price_kopeks': final_price,

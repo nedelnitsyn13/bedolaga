@@ -26,6 +26,7 @@ from app.keyboards.inline import (
     get_countries_keyboard,
     get_devices_keyboard,
     get_insufficient_balance_keyboard,
+    get_insufficient_balance_keyboard_with_cart,
     get_reset_traffic_confirm_keyboard,
 )
 from app.localization.texts import get_texts
@@ -33,10 +34,11 @@ from app.services import traffic_option_rules
 from app.services.limited_squad_service import (
     LIMITED_RESET_OK,
     LIMITED_RESET_PANEL_UNAVAILABLE,
-    add_limited_traffic_purchase,
+    charge_limited_package,
     get_effective_limited_traffic_limit_gb,
     get_limited_base_traffic_gb,
     is_limited_traffic_enabled,
+    limited_display_usage,
     limited_reset_quote,
     perform_paid_limited_reset,
     process_limited_traffic,
@@ -1043,7 +1045,7 @@ async def handle_add_traffic_limited(
     # subscription's fixed-traffic tariff, so top-up stays available here.
     if is_new_arch:
         current_limit = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
-        companion_used = subscription.limited_traffic_used_gb or 0
+        companion_used = limited_display_usage(subscription, tariff)
     else:
         purchased_gb = await housekeep_limited_companion_traffic(db, subscription)
         current_limit = get_limited_companion_total_traffic_limit_gb(subscription, purchased_gb)
@@ -1052,7 +1054,15 @@ async def handle_add_traffic_limited(
     # (см. add_traffic_limited ниже), скидка должна совпадать с кабинетом.
     traffic_discount_percent = PricingEngine.get_addon_discount_percent(db_user, 'traffic', 30)
     reset_price, reset_base_price, reset_discount = limited_reset_quote(db_user, tariff) if is_new_arch else (0, 0, 0)
-    reset_note = texts.t('LIMITED_RESET_MONTHLY_NOTE') + '\n' if is_new_arch else ''
+    reset_note = (
+        (
+            f'Осталось: {max(0, current_limit - companion_used):.2f} ГБ\n'
+            'Базовый лимит обновится 1-го числа. Каждый пакет действует 30 дней.\n'
+            'Сначала расходуется трафик, который закончится раньше.\n'
+        )
+        if is_new_arch
+        else ''
+    )
     prompt_text = (
         '📈 <b>Докупить трафик — лимитный сервер</b>\n\n'
         # format_traffic округляет использованное до целых ГБ (0.3 -> "0 ГБ") —
@@ -1192,7 +1202,7 @@ async def reset_limited_traffic(
     await db.refresh(subscription)
     limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
     success_text = texts.t('LIMITED_RESET_DONE').format(
-        limit=texts.format_traffic(limit_gb), price=texts.format_price(price, round_kopeks=False)
+        limit=f'{limit_gb:.2f} ГБ', price=texts.format_price(price, round_kopeks=False)
     )
     await callback.message.edit_text(success_text, reply_markup=get_back_keyboard(db_user.language))
     await callback.answer()
@@ -1201,13 +1211,7 @@ async def reset_limited_traffic(
 
 
 async def add_traffic_limited(callback: types.CallbackQuery, db_user: User, db: AsyncSession, state: FSMContext = None):
-    """Списывает деньги и докупает трафик компаньон-аккаунту лимитного сервера.
-
-    callback_data: ``alt:{gb}:{sub_id}`` — цена берётся из того же прайс-листа,
-    что и для основного трафика (settings.get_traffic_topup_price), докупленный
-    объём копится в subscription.limited_companion_purchased_traffic_gb и
-    складывается с LIMITED_COMPANION_TRAFFIC_GB при каждой отправке в панель.
-    """
+    """Докупка LIMITED из общего прайса с отдельным учётом по подписке."""
     parts = callback.data.split(':')
     traffic_gb = int(parts[1])
     texts = get_texts(db_user.language)
@@ -1267,6 +1271,22 @@ async def add_traffic_limited(callback: types.CallbackQuery, db_user: User, db: 
 
     if price > 0 and db_user.balance_kopeks < price:
         missing_kopeks = price - db_user.balance_kopeks
+        saved = False
+        if is_new_arch:
+            saved = await user_cart_service.save_user_cart(
+                db_user.id,
+                {
+                    'cart_mode': 'add_traffic_limited',
+                    'subscription_id': subscription.id,
+                    'limited_tariff_id': tariff.id,
+                    'return_to_cart': True,
+                    'source': 'bot',
+                    'traffic_gb': traffic_gb,
+                    'price_kopeks': price,
+                    'total_price': price,
+                    'description': f'Докупка {traffic_gb} ГБ трафика (лимитный сервер)',
+                },
+            )
         message_text = texts.t('ADDON_INSUFFICIENT_FUNDS_MESSAGE').format(
             required=texts.format_price(price, round_kopeks=False),
             balance=texts.format_price(db_user.balance_kopeks, round_kopeks=False),
@@ -1275,26 +1295,20 @@ async def add_traffic_limited(callback: types.CallbackQuery, db_user: User, db: 
 
         await callback.message.edit_text(
             message_text,
-            reply_markup=get_insufficient_balance_keyboard(db_user.language, amount_kopeks=missing_kopeks),
+            reply_markup=get_insufficient_balance_keyboard_with_cart(db_user.language, missing_kopeks)
+            if saved
+            else get_insufficient_balance_keyboard(db_user.language, amount_kopeks=missing_kopeks),
             parse_mode='HTML',
         )
         await callback.answer()
         return
 
     try:
-        success = await subtract_user_balance(
-            db,
-            db_user,
-            price,
-            f'Докупка {traffic_gb} ГБ трафика (лимитный сервер)',
-        )
-
-        if not success:
-            await callback.answer('⚠️ Ошибка списания средств', show_alert=True)
-            return
-
+        description = f'Докупка {traffic_gb} ГБ трафика (лимитный сервер)'
         if is_new_arch:
-            await add_limited_traffic_purchase(db, subscription, traffic_gb)
+            if not await charge_limited_package(db, db_user, subscription, tariff, traffic_gb, price, description):
+                await callback.answer('Подписка или баланс изменились. Обновите меню.', show_alert=True)
+                return
             try:
                 service = RemnaWaveService()
                 if service.is_configured:
@@ -1307,6 +1321,9 @@ async def add_traffic_limited(callback: types.CallbackQuery, db_user: User, db: 
                     error=error,
                 )
         else:
+            if not await subtract_user_balance(db, db_user, price, description):
+                await callback.answer('⚠️ Ошибка списания средств', show_alert=True)
+                return
             await add_limited_companion_traffic(db, subscription, traffic_gb)
 
             subscription_service = SubscriptionService()
@@ -1317,13 +1334,13 @@ async def add_traffic_limited(callback: types.CallbackQuery, db_user: User, db: 
                     subscription_id=subscription.id,
                 )
 
-        await create_transaction(
-            db=db,
-            user_id=db_user.id,
-            type=TransactionType.SUBSCRIPTION_PAYMENT,
-            amount_kopeks=price,
-            description=f'Докупка {traffic_gb} ГБ трафика (лимитный сервер)',
-        )
+            await create_transaction(
+                db=db,
+                user_id=db_user.id,
+                type=TransactionType.SUBSCRIPTION_PAYMENT,
+                amount_kopeks=price,
+                description=f'Докупка {traffic_gb} ГБ трафика (лимитный сервер)',
+            )
 
         await db.refresh(db_user)
         await db.refresh(subscription)
@@ -1336,7 +1353,10 @@ async def add_traffic_limited(callback: types.CallbackQuery, db_user: User, db: 
             )
         success_text = '✅ Трафик лимитного сервера успешно добавлен!\n\n'
         success_text += f'📈 Добавлено: {traffic_gb} ГБ\n'
-        success_text += f'Новый лимит: {texts.format_traffic(new_limit)}'
+        if is_new_arch:
+            success_text += f'Осталось: {max(0, new_limit - limited_display_usage(subscription, tariff)):.2f} ГБ'
+        else:
+            success_text += f'Новый лимит: {texts.format_traffic(new_limit)}'
 
         if price > 0:
             success_text += f'\n💰 Списано: {texts.format_price(price)}'

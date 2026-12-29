@@ -247,6 +247,10 @@ async def preview_tariff_switch(
         'extra_devices': limits.extra_devices,
     }
 
+    from app.services.limited_squad_service import limited_switch_preview
+
+    response.update(await limited_switch_preview(db, subscription, current_tariff, new_tariff))
+
     # Add discount info if applicable
     if period_discount_percent > 0 and discount_value > 0:
         response['discount_percent'] = period_discount_percent

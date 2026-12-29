@@ -2580,28 +2580,30 @@ async def _auto_add_traffic_limited(
         await _delete_cart_for_subscription(user.id, cart_data)
         return False
 
-    if not settings.is_limited_companion_enabled() or not subscription.limited_companion_remnawave_id:
-        logger.warning(
-            '🔁 Автопокупка трафика (лимитный сервер): компаньон недоступен для подписки',
-            format_user_id=_format_user_id(user),
-            subscription_id=subscription.id,
-        )
-        await _delete_cart_for_subscription(user.id, cart_data)
-        return False
+    from app.services.limited_squad_service import (
+        charge_limited_package,
+        get_effective_limited_traffic_limit_gb,
+        is_limited_traffic_enabled,
+        process_limited_traffic,
+    )
+    from app.services.remnawave_service import RemnaWaveService
 
-    if get_limited_companion_base_traffic_gb(subscription) == 0:
-        # База стала безлимитной (например, триал) уже после того, как корзина
-        # была сохранена — докупка ничего не добавит, деньги списывать не за что.
-        logger.info(
-            '🔁 Автопокупка трафика (лимитный сервер): база уже безлимитная, корзина отменена',
-            format_user_id=_format_user_id(user),
-            subscription_id=subscription.id,
-        )
-        await _delete_cart_for_subscription(user.id, cart_data)
-        return False
-
-    # Lock user BEFORE price computation to prevent TOCTOU on promo-offer/group discount
     user = await lock_user_for_pricing(db, user.id)
+    subscription = await get_subscription_by_id_for_user(db, saved_subscription_id, user.id)
+    if not subscription:
+        return False
+    tariff = subscription.tariff
+    squad = is_limited_traffic_enabled(tariff)
+    if cart_data.get('limited_tariff_id') and (not squad or cart_data['limited_tariff_id'] != subscription.tariff_id):
+        await _delete_cart_for_subscription(user.id, cart_data)
+        return False
+    if not squad and (
+        not settings.is_limited_companion_enabled()
+        or not subscription.limited_companion_remnawave_id
+        or not get_limited_companion_base_traffic_gb(subscription)
+    ):
+        await _delete_cart_for_subscription(user.id, cart_data)
+        return False
 
     # Recompute base price from settings (config may have changed since cart was saved)
     base_price = settings.get_traffic_topup_price(traffic_gb)
@@ -2615,6 +2617,11 @@ async def _auto_add_traffic_limited(
         return False
 
     price_kopeks, _, _ = PricingEngine.calculate_traffic_discount(base_price, user, 30)
+    if squad:
+        price_kopeks = max(100, price_kopeks) if price_kopeks else 0
+        if price_kopeks > cart_price_kopeks or not settings.is_traffic_topup_enabled():
+            await _delete_cart_for_subscription(user.id, cart_data)
+            return False
     if price_kopeks != cart_price_kopeks:
         logger.warning(
             '🔁 Автопокупка трафика (лимитный сервер): пересчитанная цена отличается от корзины',
@@ -2633,82 +2640,108 @@ async def _auto_add_traffic_limited(
         return False
 
     description = f'Докупка {traffic_gb} ГБ трафика (лимитный сервер)'
-    try:
-        success = await subtract_user_balance(
-            db,
-            user,
-            price_kopeks,
-            description,
-            create_transaction=True,
-            payment_method=PaymentMethod.BALANCE,
-            transaction_type=TransactionType.SUBSCRIPTION_PAYMENT,
-        )
-        if not success:
-            logger.warning(
-                '❌ Автопокупка трафика (лимитный сервер): не удалось списать баланс',
-                format_user_id=_format_user_id(user),
-            )
+    if squad:
+        revision = cart_data.get('_cart_revision')
+        if not revision:
             return False
-    except Exception as error:
-        logger.error(
-            '❌ Автопокупка трафика (лимитный сервер): ошибка списания баланса',
-            format_user_id=_format_user_id(user),
-            error=error,
-            exc_info=True,
-        )
-        return False
-
-    old_purchased = subscription.limited_companion_purchased_traffic_gb or 0
-    try:
-        await add_limited_companion_traffic(db, subscription, traffic_gb)
-    except Exception as error:
-        logger.error(
-            '❌ Автопокупка трафика (лимитный сервер): ошибка сохранения докупленного трафика',
-            format_user_id=_format_user_id(user),
-            error=error,
-            exc_info=True,
-        )
-        await db.rollback()
         try:
-            from app.database.crud.user import add_user_balance
-
-            await add_user_balance(
+            if not await charge_limited_package(
+                db, user, subscription, tariff, traffic_gb, price_kopeks, description, revision=revision
+            ):
+                await db.rollback()
+                return False
+        except Exception:
+            await db.rollback()
+            logger.exception('Не удалось провести автопокупку LIMITED')
+            return False
+        new_total_limit = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
+        old_limit = new_total_limit - traffic_gb
+        try:
+            service = RemnaWaveService()
+            if service.is_configured:
+                async with service.get_api_client() as api:
+                    await process_limited_traffic(api, db, subscription, tariff, user)
+        except Exception:
+            logger.warning(
+                'Панель не подтвердила докупку LIMITED, повторит мониторинг', subscription_id=subscription.id
+            )
+    else:
+        try:
+            success = await subtract_user_balance(
                 db,
                 user,
                 price_kopeks,
-                'Возврат: ошибка автопокупки трафика лимитного сервера',
+                description,
                 create_transaction=True,
-                transaction_type=TransactionType.REFUND,
+                payment_method=PaymentMethod.BALANCE,
+                transaction_type=TransactionType.SUBSCRIPTION_PAYMENT,
             )
-        except Exception as refund_error:
-            logger.critical(
-                'CRITICAL: Автопокупка трафика (лимитный сервер): не удалось вернуть средства',
+            if not success:
+                logger.warning(
+                    '❌ Автопокупка трафика (лимитный сервер): не удалось списать баланс',
+                    format_user_id=_format_user_id(user),
+                )
+                return False
+        except Exception as error:
+            logger.error(
+                '❌ Автопокупка трафика (лимитный сервер): ошибка списания баланса',
                 format_user_id=_format_user_id(user),
-                price_kopeks=price_kopeks,
-                refund_error=refund_error,
+                error=error,
+                exc_info=True,
             )
-        return False
+            return False
 
-    try:
-        subscription_service = SubscriptionService()
-        synced = await subscription_service.resync_limited_companion(db, subscription)
-        if not synced:
+        old_purchased = subscription.limited_companion_purchased_traffic_gb or 0
+        try:
+            await add_limited_companion_traffic(db, subscription, traffic_gb)
+        except Exception as error:
+            logger.error(
+                '❌ Автопокупка трафика (лимитный сервер): ошибка сохранения докупленного трафика',
+                format_user_id=_format_user_id(user),
+                error=error,
+                exc_info=True,
+            )
+            await db.rollback()
+            try:
+                from app.database.crud.user import add_user_balance
+
+                await add_user_balance(
+                    db,
+                    user,
+                    price_kopeks,
+                    'Возврат: ошибка автопокупки трафика лимитного сервера',
+                    create_transaction=True,
+                    transaction_type=TransactionType.REFUND,
+                )
+            except Exception as refund_error:
+                logger.critical(
+                    'CRITICAL: Автопокупка трафика (лимитный сервер): не удалось вернуть средства',
+                    format_user_id=_format_user_id(user),
+                    price_kopeks=price_kopeks,
+                    refund_error=refund_error,
+                )
+            return False
+
+        try:
+            subscription_service = SubscriptionService()
+            synced = await subscription_service.resync_limited_companion(db, subscription)
+            if not synced:
+                logger.warning(
+                    '⚠️ Автопокупка трафика (лимитный сервер): не удалось применить в панели',
+                    subscription_id=subscription.id,
+                )
+        except Exception as error:
             logger.warning(
-                '⚠️ Автопокупка трафика (лимитный сервер): не удалось применить в панели',
-                subscription_id=subscription.id,
+                '⚠️ Автопокупка трафика (лимитный сервер): ошибка синка с Remnawave',
+                format_user_id=_format_user_id(user),
+                error=error,
             )
-    except Exception as error:
-        logger.warning(
-            '⚠️ Автопокупка трафика (лимитный сервер): ошибка синка с Remnawave',
-            format_user_id=_format_user_id(user),
-            error=error,
+
+        old_limit = get_limited_companion_total_traffic_limit_gb(subscription, old_purchased)
+        new_total_limit = get_limited_companion_total_traffic_limit_gb(
+            subscription, subscription.limited_companion_purchased_traffic_gb or 0
         )
-
     await _delete_cart_for_subscription(user.id, cart_data)
-
-    new_total_limit = get_limited_companion_total_traffic_limit_gb(
-        subscription, subscription.limited_companion_purchased_traffic_gb or 0
-    )
     logger.info(
         '✅ Автопокупка трафика (лимитный сервер): пользователь добавил трафик',
         format_user_id=_format_user_id(user),
@@ -2762,7 +2795,7 @@ async def _auto_add_traffic_limited(
                 user,
                 subscription,
                 'traffic',
-                get_limited_companion_total_traffic_limit_gb(subscription, old_purchased),
+                old_limit,
                 new_total_limit,
                 price_kopeks,
             )
@@ -3965,7 +3998,7 @@ async def _auto_purchase_gift(
     return True
 
 
-ADDON_CART_MODES = frozenset({'add_traffic', 'add_devices'})
+ADDON_CART_MODES = frozenset({'add_traffic', 'add_traffic_limited', 'add_devices'})
 
 
 async def resume_addon_cart(

@@ -411,14 +411,19 @@ async def _build_subscription_info_async(db: AsyncSession, subscription: Subscri
             subscription, tariff, purchased_gb
         )
 
-    from app.services.limited_squad_service import get_effective_limited_traffic_limit_gb, is_limited_traffic_enabled
+    from app.services.limited_squad_service import (
+        get_active_limited_traffic_purchases_gb,
+        get_effective_limited_traffic_limit_gb,
+        is_limited_traffic_enabled,
+        limited_display_usage,
+    )
 
     if is_limited_traffic_enabled(tariff):
         info.limited_traffic_enabled = True
         info.limited_squad_active = bool(subscription.limited_squad_active)
-        info.limited_traffic_used_gb = subscription.limited_traffic_used_gb or 0.0
+        info.limited_traffic_used_gb = limited_display_usage(subscription, tariff)
         info.limited_traffic_limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
-        info.limited_traffic_purchased_gb = info.limited_traffic_limit_gb - (tariff.limited_base_traffic_gb or 0)
+        info.limited_traffic_purchased_gb = await get_active_limited_traffic_purchases_gb(db, subscription)
     # Управляемый учёт: расход и остаток — из учёта, как у пользователя. Сырой
     # счётчик панели при этом не сбрасывается вместе с базой и показывается
     # отдельно (UserPanelInfoResponse), а не как расход подписки.
@@ -2293,6 +2298,7 @@ async def update_user_subscription(
             apply_limited_traffic_reset,
             is_limited_traffic_enabled,
             measure_limited_reset_baseline,
+            refresh_limited_traffic_usage,
         )
         from app.services.remnawave_service import RemnaWaveService
 
@@ -2307,6 +2313,8 @@ async def update_user_subscription(
         if not service.is_configured:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Panel is not configured')
         async with service.get_api_client() as api:
+            if await refresh_limited_traffic_usage(api, db, subscription, squad_tariff, user, commit=False) is None:
+                raise HTTPException(status_code=502, detail='Could not settle LIMITED usage')
             baseline = await measure_limited_reset_baseline(api, subscription, squad_tariff, user)
             if baseline is None:
                 raise HTTPException(

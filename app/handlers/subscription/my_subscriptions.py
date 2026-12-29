@@ -29,6 +29,8 @@ from app.services.limited_squad_service import (
     get_effective_limited_traffic_limit_gb,
     get_limited_base_traffic_gb,
     is_limited_traffic_enabled,
+    limited_display_usage,
+    limited_remainders,
 )
 from app.utils.legacy_subscription import is_legacy_subscription
 from app.utils.subscription_utils import get_display_subscription_link
@@ -63,7 +65,7 @@ def _status_label(sub, language: str | None = None) -> str:
     return ''
 
 
-def _format_subscription_line(sub, idx: int, language: str | None = None) -> str:
+def _format_subscription_line(sub, idx: int, language: str | None = None, remaining: float | None = None) -> str:
     """Format a single subscription for the list view."""
     texts = get_texts(language)
     tariff_name = sub.tariff.name if sub.tariff else texts.t('SUBSCRIPTION_UI_NAME')
@@ -90,12 +92,7 @@ def _format_subscription_line(sub, idx: int, language: str | None = None) -> str
     parts = [f'{emoji} <b>{idx}. {tariff_name}</b>{label}']
     parts.append(texts.t('SUBSCRIPTION_UI_LIST_TRAFFIC').format(traffic=traffic))
     if is_limited_traffic_enabled(sub.tariff):
-        # Компактный список — синхронный форматтер, без похода в БД за
-        # активными докупками (см. детальную карточку ниже, там точный
-        # итог). Показываем базу тарифа — не точный total, но честно.
-        limited_base = get_limited_base_traffic_gb(sub.tariff)
-        limited_used = f'{sub.limited_traffic_used_gb:.1f}' if sub.limited_traffic_used_gb else '0'
-        limited_traffic = '∞' if limited_base == 0 else f'{limited_used}/{limited_base}+ ГБ'
+        limited_traffic = '∞' if remaining is None else f'осталось {remaining:.2f} ГБ'
         parts.append(f'   🌐 Лимитный сервер: {limited_traffic}')
     elif settings.is_limited_companion_enabled() and getattr(sub, 'limited_companion_remnawave_id', None):
         companion_purchased = sub.limited_companion_purchased_traffic_gb or 0
@@ -298,8 +295,9 @@ async def show_my_subscriptions(
         keyboard = types.InlineKeyboardMarkup(inline_keyboard=buttons)
     else:
         lines = [texts.t('SUBSCRIPTION_UI_LIST_TITLE')]
+        balances = await limited_remainders(db, subscriptions)
         for idx, sub in enumerate(subscriptions, 1):
-            lines.append(_format_subscription_line(sub, idx, db_user.language))
+            lines.append(_format_subscription_line(sub, idx, db_user.language, balances.get(sub.id)))
             lines.append('')  # empty line between subscriptions
         text = '\n'.join(lines)
         keyboard = _build_subscriptions_keyboard(subscriptions, db_user.language, gift_enabled=gift_enabled)
@@ -372,11 +370,11 @@ async def show_subscription_detail(
 
     if is_limited_traffic_enabled(subscription.tariff):
         limited_limit = await get_effective_limited_traffic_limit_gb(db, subscription, subscription.tariff)
-        limited_used = subscription.limited_traffic_used_gb or 0
-        limited_limit_text = '∞' if limited_limit == 0 else f'{limited_limit} ГБ'
+        limited_used = limited_display_usage(subscription, subscription.tariff)
+        limited_limit_text = '∞' if limited_limit == 0 else f'{limited_limit:.2f} ГБ'
         text += f'\n🌐 Лимитный сервер: {limited_used:.1f} / {limited_limit_text}\n'
         if limited_limit:
-            text += '   🔄 Сброс 1-го числа каждого месяца\n'
+            text += f'   Осталось {max(0, limited_limit - limited_used):.2f} ГБ · База обновится 1-го числа\n'
     elif settings.is_limited_companion_enabled() and getattr(subscription, 'limited_companion_remnawave_id', None):
         companion_purchased = await housekeep_limited_companion_traffic(db, subscription)
         companion_limit = get_limited_companion_total_traffic_limit_gb(subscription, companion_purchased)

@@ -337,3 +337,37 @@ async def test_reset_is_unavailable_without_a_price(monkeypatch) -> None:
             await reset_limited_squad_traffic(user=user, db=db, subscription_id=None)
 
         assert exc_info.value.status_code == 400
+
+
+async def test_limited_auto_purchase_once_without_companion(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import select
+
+    from app.services import subscription_auto_purchase_service as auto
+
+    monkeypatch.setattr(settings, 'TRAFFIC_TOPUP_ENABLED', True)
+    monkeypatch.setattr(settings, 'LIMITED_COMPANION_ENABLED', False)
+    monkeypatch.setattr(settings, 'TRAFFIC_TOPUP_PACKAGES_CONFIG', '20:10000:true')
+    monkeypatch.setattr(auto, '_delete_cart_for_subscription', AsyncMock(return_value=True))
+    async with memory_session(monkeypatch, TABLES) as db:
+        user = await _create_user(db, telegram_id=7466, balance_kopeks=50000)
+        tariff = await _create_tariff(db)
+        sub = await _create_subscription(db, user, tariff, used_gb=50)
+        cart = {
+            'cart_mode': 'add_traffic_limited',
+            'subscription_id': sub.id,
+            'limited_tariff_id': tariff.id,
+            'traffic_gb': 20,
+            'price_kopeks': 10000,
+            '_cart_revision': 'abc',
+        }
+        assert not await auto._auto_add_traffic_limited(db, user, {**cart, 'limited_tariff_id': 999})
+        assert not await auto._auto_add_traffic_limited(db, user, {**cart, 'price_kopeks': 5000})
+        assert await auto._auto_add_traffic_limited(db, user, cart)
+        assert not await auto._auto_add_traffic_limited(db, user, cart)
+        await db.refresh(user)
+        assert user.balance_kopeks == 40000
+        assert len((await db.scalars(select(Transaction))).all()) == 1
+        packages = (await db.scalars(select(LimitedCompanionTrafficPurchase))).all()
+        assert len(packages) == 1 and packages[0].traffic_gb == 20

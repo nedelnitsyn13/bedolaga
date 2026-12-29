@@ -257,3 +257,46 @@ async def test_concurrent_switch_of_selected_subscription_charges_once(postgres_
         assert list(
             (await db.execute(select(Subscription.id, Subscription.tariff_id).order_by(Subscription.id))).all()
         ) == [(11, 3), (12, 2), (21, 1)]
+
+
+@pytest.mark.parametrize('price,base,remaining', [(3000, 70, 23), (300, 20, 3)])
+async def test_switch_preserves_limited_spending_and_paid_remainder(
+    postgres_database, monkeypatch, price, base, remaining
+):
+    from app.database.models import LimitedCompanionTrafficPurchase
+    from app.services.limited_squad_service import get_effective_limited_traffic_limit_gb, limited_display_usage
+
+    async with switch_data(postgres_database, monkeypatch) as (db, user):
+        sub = await db.get(Subscription, 11)
+        end = sub.end_date
+        old = await db.get(Tariff, 1)
+        target = await db.get(Tariff, 3)
+        for tariff, gb in [(old, 50), (target, base)]:
+            tariff.limited_traffic_enabled = True
+            tariff.limited_base_traffic_gb = gb
+            tariff.limited_squad_uuids = ['pool']
+            tariff.traffic_limit_gb = 0
+        target.period_prices = {'30': price}
+        sub.traffic_limit_gb = 0
+        sub.limited_traffic_used_gb = 57
+        sub.limited_package_used_bytes = 7 * 1024**3
+        sub.limited_node_bytes = {'node': 57 * 1024**3}
+        db.add(
+            LimitedCompanionTrafficPurchase(
+                subscription_id=11,
+                traffic_gb=10,
+                spent_bytes=7 * 1024**3,
+                expires_at=datetime.now(UTC) + timedelta(days=4),
+            )
+        )
+        await db.commit()
+        request = TariffPurchaseRequest(tariff_id=3, period_days=30)
+        preview = await route.preview_tariff_switch(request, user, db, 11)
+        result = await route.switch_tariff(request, user, db, 11)
+        assert result['charged_kopeks'] == preview['upgrade_cost_kopeks']
+        assert preview['limited_remaining_gb'] == remaining
+        await db.refresh(sub)
+        assert sub.end_date == end and sub.traffic_limit_gb == 0 and sub.tariff_id == 3
+        assert sub.limited_node_bytes == {'node': 57 * 1024**3}
+        total = await get_effective_limited_traffic_limit_gb(db, sub, target)
+        assert total - limited_display_usage(sub, target) == remaining

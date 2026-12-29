@@ -320,3 +320,82 @@ async def test_unconfirmed_removal_retries_and_keeps_real_main_squads(monkeypatc
         await limited_squad_service.process_limited_traffic(api, db, sub, tariff, user)
         assert api.update_calls == [['main-live'], ['main-live']]
         assert not sub.limited_squad_active
+
+
+async def test_fefo_fractional_usage_and_reset(monkeypatch):
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=0)
+        first = LimitedCompanionTrafficPurchase(
+            subscription_id=sub.id,
+            traffic_gb=10,
+            created_at=NOW - timedelta(days=29),
+            expires_at=NOW + timedelta(days=1),
+        )
+        second = LimitedCompanionTrafficPurchase(
+            subscription_id=sub.id, traffic_gb=20, created_at=NOW, expires_at=NOW + timedelta(days=30)
+        )
+        db.add_all([second, first])
+        await db.commit()
+
+        async def sample(total):
+            await limited_squad_service._allocate_usage(db, sub, tariff, total, NOW)
+            await db.commit()
+
+        await sample(7 * GB + GB // 2)
+        await sample(7 * GB + GB // 2)
+        assert first.spent_bytes == 7 * GB + GB // 2 and second.spent_bytes == 0
+        await sample(40 * GB)
+        assert first.spent_bytes == 10 * GB and second.spent_bytes == 0
+        await sample(65 * GB)
+        assert second.spent_bytes == 5 * GB
+        assert sub.limited_package_used_bytes == 15 * GB
+
+
+async def test_midnight_and_paid_reset_keep_only_remaining_package(monkeypatch):
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=50)
+        now = datetime.now(UTC)
+        midnight = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        sub.limited_usage_start = (midnight - timedelta(days=3)).date()
+        pkg = LimitedCompanionTrafficPurchase(
+            subscription_id=sub.id,
+            traffic_gb=10,
+            created_at=midnight - timedelta(days=2),
+            expires_at=now + timedelta(days=5),
+        )
+        db.add(pkg)
+        await db.commit()
+
+        class Panel(_Api):
+            async def get_bandwidth_stats_nodes_usage(self, nodes, start, end):
+                self.used_bytes = 57 * GB if end < midnight.date().isoformat() else 0
+                return await super().get_bandwidth_stats_nodes_usage(nodes, start, end)
+
+        api = Panel(0)
+        await refresh_limited_traffic_usage(api, db, sub, tariff, user)
+        assert sub.limited_traffic_used_gb == 0
+        assert await limited_squad_service.get_effective_limited_traffic_limit_gb(db, sub, tariff) == 53
+        await apply_limited_traffic_reset(api, db, sub, tariff, user, 0)
+        assert await limited_squad_service.get_effective_limited_traffic_limit_gb(db, sub, tariff) == 53
+        assert pkg.spent_bytes == 7 * GB
+
+
+async def test_squad_changes_keep_history_without_double_counting(monkeypatch):
+    class Panel(_Api):
+        async def get_internal_squad_accessible_nodes(self, uuid):
+            return [_Node(uuid)]
+
+        async def get_bandwidth_stats_nodes_usage(self, nodes, start, end):
+            return {
+                'nodes': [
+                    {'uuid': node, 'users': [{'id': 77, 'totalBytes': GB * {'a': 20, 'b': 10, 'c': 5}[node]}]}
+                    for node in nodes
+                ]
+            }
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        user, tariff, sub = await _setup(db, used_gb=0)
+        for squads, expected in [(['a', 'b'], 30), (['b', 'c'], 35), (['a', 'b'], 35)]:
+            tariff.limited_squad_uuids = squads
+            await db.commit()
+            assert await refresh_limited_traffic_usage(Panel(0), db, sub, tariff, user) == expected

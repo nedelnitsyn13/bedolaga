@@ -49,7 +49,11 @@ from app.database.crud.tariff import get_tariff_by_id
 from app.database.crud.user_message import get_random_active_message
 from app.database.models import User
 from app.localization.texts import Texts
-from app.services.limited_squad_service import get_limited_base_traffic_gb, is_limited_traffic_enabled
+from app.services.limited_squad_service import (
+    get_limited_base_traffic_gb,
+    is_limited_traffic_enabled,
+    limited_remainders,
+)
 from app.utils.cache import cache
 from app.utils.formatters import format_username_link
 from app.utils.logo_fingerprint import logo_version
@@ -331,7 +335,7 @@ def _renew_link(subscription_id: int | None, texts) -> str:
     return f'<a href="{url}">{label}</a>'
 
 
-def _companion_traffic_text(subscription, texts) -> str | None:
+def _companion_traffic_text(subscription, texts, balances=None) -> str | None:
     """Трафик лимитного сервера, если он есть у подписки (LIMITED squad или legacy companion).
 
     Компактный синхронный форматтер — как в handlers/subscription/my_subscriptions.py:
@@ -340,6 +344,8 @@ def _companion_traffic_text(subscription, texts) -> str | None:
     """
     tariff = getattr(subscription, 'tariff', None)
     if is_limited_traffic_enabled(tariff):
+        if balances and getattr(subscription, 'id', None) in balances:
+            return f'осталось {balances[subscription.id]:.2f} ГБ'
         base = get_limited_base_traffic_gb(tariff)
         used = f'{subscription.limited_traffic_used_gb:.1f}' if subscription.limited_traffic_used_gb else '0'
         return '∞' if base == 0 else f'{used}/{base}+ ГБ'
@@ -467,7 +473,7 @@ def _trial_offer_link(user: User, texts) -> str:
     return f'<a href="{html.escape(url, quote=True)}"><b>{label}</b></a>'
 
 
-def _build_subscriptions_table(subscriptions, texts) -> str:
+def _build_subscriptions_table(subscriptions, texts, balances=None) -> str:
     if not subscriptions:
         return f'<p>{_rich_text(texts.t("SUB_STATUS_NONE"))}</p>'
 
@@ -506,7 +512,7 @@ def _build_subscriptions_table(subscriptions, texts) -> str:
         # colspan-строка видна всегда.
         if actual_status in {'active', 'trial', 'limited'}:
             usage_parts = [f'📊 {html.escape(_traffic_usage_text(subscription, texts))}']
-            companion_text = _companion_traffic_text(subscription, texts)
+            companion_text = _companion_traffic_text(subscription, texts, balances)
             if companion_text:
                 usage_parts.append(f'🌐 {html.escape(companion_text)}')
             device_limit = getattr(subscription, 'device_limit', None)
@@ -571,7 +577,7 @@ async def _build_single_subscription_block(user: User, texts, db: AsyncSession) 
         lines.append(
             _rich_text(traffic_template).replace('{traffic}', html.escape(_traffic_usage_text(subscription, texts)))
         )
-        companion_text = _companion_traffic_text(subscription, texts)
+        companion_text = _companion_traffic_text(subscription, texts, await limited_remainders(db, [subscription]))
         if companion_text:
             companion_template = texts.t('MAIN_MENU_RICH_COMPANION_TRAFFIC')
             lines.append(_rich_text(companion_template).replace('{traffic}', html.escape(companion_text)))
@@ -612,7 +618,9 @@ async def build_main_menu_rich_html(user: User, texts, db: AsyncSession) -> str:
         subscriptions = await get_all_subscriptions_by_user_id(db, user.id)
         # Неоплаченные черновики триала не показываем как существующую подписку
         subscriptions = [sub for sub in subscriptions if not getattr(sub, 'is_pending_trial', False)]
-        subscription_block = _build_subscriptions_table(subscriptions, texts)
+        subscription_block = _build_subscriptions_table(
+            subscriptions, texts, await limited_remainders(db, subscriptions)
+        )
         if len(subscriptions) > 1 and settings.MAIN_MENU_RICH_SUBSCRIPTIONS_COLLAPSIBLE:
             # Несколько подписок раздувают меню — сворачиваем таблицу в details;
             # summary служит заголовком (h6 не дублируем), счётчик — вместо содержимого.

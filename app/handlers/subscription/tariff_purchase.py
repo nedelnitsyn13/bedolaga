@@ -3783,6 +3783,15 @@ async def select_tariff_switch(
         cur_tariff_sw = await get_tariff_by_id(db, current_subscription_sw.tariff_id)
         if cur_tariff_sw:
             rem_days = switch_remaining_days(current_subscription_sw)
+            if (
+                cur_tariff_sw.is_daily
+                and tariff.is_daily
+                and rem_days > 0
+                and not current_subscription_sw.is_trial
+                and current_subscription_sw.status in ('active', 'limited')
+            ):
+                await preview_instant_switch(callback, db_user, db, state)
+                return
             try:
                 _, is_up = _calculate_instant_switch_cost(cur_tariff_sw, tariff, rem_days, db_user)
             except TariffSwitchPricingUnavailableError:
@@ -4410,6 +4419,17 @@ async def confirm_daily_tariff_switch(
         await callback.answer(texts.t('PAYMENT_BUTTON_USED'), show_alert=True)
         return
 
+    if (
+        subscription.tariff
+        and subscription.tariff.is_daily
+        and not was_trial
+        and subscription.status in ('active', 'limited')
+        and switch_remaining_days(subscription) > 0
+    ):
+        # Старая кнопка покупки дня: заново показать бесплатную смену.
+        await preview_instant_switch(callback, db_user, db, state)
+        return
+
     settled = await _settle_packages(callback, db, subscription, texts)
     if settled is None:
         return
@@ -5022,6 +5042,17 @@ async def preview_instant_switch(
     # Проверяем баланс
     user_balance = db_user.balance_kopeks or 0
 
+    from app.services.limited_squad_service import limited_switch_preview
+
+    preview = await limited_switch_preview(db, subscription, current_tariff, new_tariff)
+    limited_note = ''
+    if preview.get('limited_available') is False:
+        limited_note = '\n' + texts.t('TARIFF_SWITCH_LIMITED_MISSING')
+    elif preview.get('limited_unlimited'):
+        limited_note = '\n' + texts.t('TARIFF_SWITCH_LIMITED_UNLIMITED')
+    elif 'limited_remaining_gb' in preview:
+        limited_note = '\n' + texts.t('TARIFF_SWITCH_LIMITED_LEFT').format(gb=preview['limited_remaining_gb'])
+
     traffic, devices_text = _limits_text(limits, texts)
     if current_tariff.is_daily and not new_tariff.is_daily and limits.extra_devices:
         # Уход с суточного тарифа покупает целый период: доп. устройства уже в доплате
@@ -5036,7 +5067,9 @@ async def preview_instant_switch(
     # Проверяем, суточный ли новый тариф
     is_new_daily = getattr(new_tariff, 'is_daily', False)
     daily_warning = ''
-    if is_new_daily and remaining_days > 1:
+    if is_new_daily and current_tariff.is_daily:
+        daily_warning = '\n\n' + texts.t('TARIFF_SWITCH_DAILY_KEEP_PERIOD')
+    elif is_new_daily and remaining_days > 1:
         daily_warning = '\n\n' + texts.t('DAILY_SWITCH_WARNING').format(days=remaining_days)
 
     # Для суточного тарифа особая логика показа
@@ -5050,23 +5083,23 @@ async def preview_instant_switch(
         )
         user_balance = db_user.balance_kopeks or 0
 
-        if user_balance >= daily_price:
+        # Бесплатное переключение не должно стать платным при повторном нажатии старой кнопки.
+        terms = ('d' if current_tariff.is_daily else '') + limits.terms(daily_price)
+        if current_tariff.is_daily or user_balance >= daily_price:
             await callback.message.edit_text(
                 texts.t('TARIFF_SWITCH_DAILY_PREVIEW').format(
                     current=html.escape(current_tariff.name),
                     current_traffic=current_traffic,
                     current_devices=current_devices,
                     name=html.escape(new_tariff.name),
-                    traffic=traffic,
+                    traffic=traffic + limited_note,
                     devices=devices_text,
                     price=format_price_kopeks(daily_price),
                     discount=discount_text,
                     balance=format_price_kopeks(user_balance),
                     warning=daily_warning,
                 ),
-                reply_markup=get_instant_switch_confirm_keyboard(
-                    tariff_id, db_user.language, limits.terms(daily_price)
-                ),
+                reply_markup=get_instant_switch_confirm_keyboard(tariff_id, db_user.language, terms),
                 parse_mode='HTML',
             )
         else:
@@ -5103,7 +5136,7 @@ async def preview_instant_switch(
                     current_traffic=current_traffic,
                     current_devices=current_devices,
                     name=html.escape(new_tariff.name),
-                    traffic=traffic,
+                    traffic=traffic + limited_note,
                     devices=devices_text,
                     days=shown_days,
                     cost=format_price_kopeks(upgrade_cost),
@@ -5135,7 +5168,7 @@ async def preview_instant_switch(
                 current_traffic=current_traffic,
                 current_devices=current_devices,
                 name=html.escape(new_tariff.name),
-                traffic=traffic,
+                traffic=traffic + limited_note,
                 devices=devices_text,
                 days=shown_days,
             ),
@@ -5528,7 +5561,8 @@ async def confirm_instant_switch(
     shown_price = upgrade_cost
     if new_tariff.is_daily:
         shown_price = (await _daily_switch_pricing(new_tariff, new_device_limit, db_user)).final_total
-    if callback.data.split(':')[2:] != [limits.terms(shown_price)]:
+    terms = ('d' if current_tariff.is_daily and new_tariff.is_daily else '') + limits.terms(shown_price)
+    if callback.data.split(':')[2:] != [terms]:
         await _refuse_changed_terms(
             callback, texts, preview_instant_switch, f'instant_sw_preview:{tariff_id}', db_user, db, state
         )
@@ -5580,8 +5614,8 @@ async def confirm_instant_switch(
             charged_days = switch_result.new_period_days or remaining_days
 
         # Проверяем, суточный ли новый тариф
-        is_new_daily = getattr(new_tariff, 'is_daily', False)
-        if is_new_daily:
+        switching_to_daily = new_tariff.is_daily and not current_tariff.is_daily
+        if switching_to_daily:
             # Apply group + promo-offer discounts via PricingEngine (single source of truth)
             daily_pricing = await _daily_switch_pricing(new_tariff, new_device_limit, db_user)
             daily_price = daily_pricing.final_total
@@ -5632,14 +5666,14 @@ async def confirm_instant_switch(
         if reset_used_traffic and accounting_panel is None:
             subscription.traffic_used_gb = 0.0
 
-        if is_new_daily:
+        if switching_to_daily:
             # Для суточного тарифа - сбрасываем на 1 день и настраиваем суточные параметры
             subscription.end_date = datetime.now(UTC) + timedelta(days=1)
             subscription.pending_panel_expire_at = subscription.end_date
             subscription.is_trial = False
             subscription.is_daily_paused = False
             subscription.last_daily_charge_at = datetime.now(UTC)
-        elif switch_result.new_period_days > 0:
+        elif not new_tariff.is_daily and switch_result.new_period_days > 0:
             # С суточного тарифа оплачен целый период — как в кабинете и мини-приложении
             subscription.last_purchased_period_days = switch_result.new_period_days
             subscription.end_date = datetime.now(UTC) + timedelta(days=switch_result.new_period_days)
@@ -5763,7 +5797,7 @@ async def confirm_instant_switch(
         traffic, _ = _limits_text(limits, texts)
 
         # Для суточного тарифа другое сообщение об успехе
-        if is_new_daily:
+        if switching_to_daily:
             await callback.message.edit_text(
                 texts.t('TARIFF_SWITCH_DAILY_SUCCESS').format(
                     name=html.escape(new_tariff.name),

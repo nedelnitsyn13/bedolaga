@@ -31,7 +31,7 @@ from time import monotonic
 
 import aiohttp
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -213,11 +213,16 @@ async def apply_limited_traffic_reset(
     subscription.limited_usage_start = subscription.limited_traffic_reset_at.date()
     subscription.limited_traffic_reset_offset_bytes = max(0, int(baseline_bytes))
     subscription.limited_traffic_used_gb = 0.0
+    subscription.limited_package_used_bytes = 0
+    subscription.limited_node_bytes = None
     await db.flush((subscription,))
     await db.commit()
-    await sync_limited_squad_state(api, db, subscription, tariff, user)
-    limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
-    await push_limited_traffic_usage(subscription, user, 0.0, limit_gb, is_trial=bool(subscription.is_trial))
+    try:
+        await sync_limited_squad_state(api, db, subscription, tariff, user)
+        limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
+        await push_limited_traffic_usage(subscription, user, 0.0, limit_gb, is_trial=bool(subscription.is_trial))
+    except Exception:
+        logger.exception('Сброс сохранён, повторную синхронизацию выполнит мониторинг', subscription_id=subscription.id)
 
 
 def limited_reset_quote(user, tariff: Tariff | None) -> tuple[int, int, int]:
@@ -246,6 +251,39 @@ LIMITED_RESET_PANEL_UNAVAILABLE = 'panel_unavailable'
 LIMITED_RESET_CHARGE_FAILED = 'charge_failed'
 
 
+async def _limited_payment(db, user, price, description):
+    from app.database.crud.transaction import create_transaction
+    from app.database.crud.user import subtract_user_balance
+    from app.database.models import PaymentMethod, TransactionType
+
+    if price and not await subtract_user_balance(db, user, price, description, commit=False):
+        return None
+    return await create_transaction(
+        db=db,
+        user_id=user.id,
+        type=TransactionType.SUBSCRIPTION_PAYMENT,
+        amount_kopeks=price,
+        description=description,
+        payment_method=PaymentMethod.BALANCE,
+        commit=False,
+    )
+
+
+async def _after_limited_payment(db, transaction):
+    from app.database.crud.transaction import emit_transaction_side_effects
+    from app.database.models import PaymentMethod, TransactionType
+
+    await emit_transaction_side_effects(
+        db,
+        transaction,
+        amount_kopeks=abs(transaction.amount_kopeks),
+        user_id=transaction.user_id,
+        type=TransactionType.SUBSCRIPTION_PAYMENT,
+        payment_method=PaymentMethod.BALANCE,
+        description=transaction.description,
+    )
+
+
 async def perform_paid_limited_reset(
     db: AsyncSession, user, subscription: Subscription, tariff: Tariff | None, price_kopeks: int
 ) -> str:
@@ -255,9 +293,6 @@ async def perform_paid_limited_reset(
     баланс — проверен. Деньги берутся только после того, как панель отдала
     сегодняшний расход: без него нельзя отсечь уже израсходованное.
     """
-    from app.database.crud.transaction import create_transaction
-    from app.database.crud.user import subtract_user_balance
-    from app.database.models import TransactionType
     from app.services.remnawave_service import RemnaWaveService
 
     service = RemnaWaveService()
@@ -266,6 +301,19 @@ async def perform_paid_limited_reset(
 
     description = f'Обновление трафика лимитного сервера ({get_limited_base_traffic_gb(tariff)} ГБ)'
     async with service.get_api_client() as api:
+        await db.refresh(subscription, ['tariff_id', 'status', 'end_date'], with_for_update=True)
+        if (
+            not tariff
+            or subscription.tariff_id != tariff.id
+            or subscription.status not in ('active', 'trial')
+            or subscription.end_date <= datetime.now(UTC)
+        ):
+            return LIMITED_RESET_CHARGE_FAILED
+        # Учесть последние байты до сброса. Пополнение пакетов при сбросе запрещено.
+        if await get_active_limited_traffic_purchases_gb(db, subscription):
+            measured = await refresh_limited_traffic_usage(api, db, subscription, tariff, user, commit=False)
+            if measured is None:
+                return LIMITED_RESET_PANEL_UNAVAILABLE
         try:
             baseline = await measure_limited_reset_baseline(api, subscription, tariff, user)
         except Exception as error:
@@ -274,60 +322,98 @@ async def perform_paid_limited_reset(
         if baseline is None:
             return LIMITED_RESET_PANEL_UNAVAILABLE
 
-        if price_kopeks > 0 and not await subtract_user_balance(db, user, price_kopeks, description):
+        payment = await _limited_payment(db, user, price_kopeks, description)
+        if payment is None:
             return LIMITED_RESET_CHARGE_FAILED
-
-        try:
-            await apply_limited_traffic_reset(api, db, subscription, tariff, user, baseline)
-        except Exception as error:
-            # Обнуление в БД уже записано; панель догонит мониторинг.
-            logger.error(
-                'Обновление LIMITED-пула не удалось применить в панели',
-                subscription_id=subscription.id,
-                error=error,
-            )
-
-    await create_transaction(
-        db=db,
-        user_id=user.id,
-        type=TransactionType.SUBSCRIPTION_PAYMENT,
-        amount_kopeks=price_kopeks,
-        description=description,
-    )
+        await apply_limited_traffic_reset(api, db, subscription, tariff, user, baseline)
+        await _after_limited_payment(db, payment)
     return LIMITED_RESET_OK
 
 
-async def get_active_limited_traffic_purchases_gb(db: AsyncSession, subscription: Subscription) -> int:
-    """Housekeep + сумма активных докупок LIMITED-пула.
-
-    Переиспользует ``limited_companion_traffic_purchases`` как хранилище —
-    таблица не привязана к схеме компаньон-аккаунта (только
-    ``subscription_id``/``traffic_gb``/``expires_at``). В отличие от
-    ``crud.subscription.housekeep_limited_companion_traffic`` НЕ пишет в
-    ``subscription.limited_companion_purchased_traffic_gb`` — то поле
-    принадлежит старой архитектуре; здесь сумма просто возвращается
-    вызывающему.
-    """
-    now = datetime.now(UTC)
-
-    await db.execute(
-        delete(LimitedCompanionTrafficPurchase)
-        .where(
-            LimitedCompanionTrafficPurchase.subscription_id == subscription.id,
-            LimitedCompanionTrafficPurchase.expires_at <= now,
-        )
-        .execution_options(synchronize_session='fetch')
+async def _packages(db, subscription, now, *, lock=False):
+    purchase = LimitedCompanionTrafficPurchase
+    query = (
+        select(purchase)
+        .where(purchase.subscription_id == subscription.id, purchase.expires_at > now)
+        .order_by(purchase.expires_at, purchase.id)
     )
-    result = await db.execute(
-        select(LimitedCompanionTrafficPurchase.traffic_gb).where(
-            LimitedCompanionTrafficPurchase.subscription_id == subscription.id,
-            LimitedCompanionTrafficPurchase.expires_at > now,
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return (await db.scalars(query)).all()
+
+
+def _remaining(package) -> int:
+    return max(0, package.traffic_gb * GB_IN_BYTES - (package.spent_bytes or 0))
+
+
+async def get_active_limited_traffic_purchases_gb(db: AsyncSession, subscription: Subscription) -> float:
+    """Только неизрасходованный остаток. Истечение пакета не отнимает базовый трафик."""
+    return sum(_remaining(row) for row in await _packages(db, subscription, datetime.now(UTC))) / GB_IN_BYTES
+
+
+async def _allocate_usage(db, subscription, tariff, total: int, now: datetime) -> None:
+    """Под блокировкой подписки распределить только прирост, сначала из ближайшего к сгоранию остатка."""
+    base = get_limited_base_traffic_gb(tariff) * GB_IN_BYTES
+    previous = round((subscription.limited_traffic_used_gb or 0) * GB_IN_BYTES)
+    covered = subscription.limited_package_used_bytes
+    if covered is None:
+        # До миграции известен только общий счётчик. Старый расход сверх базы
+        # уже покрыт докупками. Не выдаём эту часть заново при первом сбросе.
+        previous = min(previous, base)
+        covered = 0
+    delta = total - previous
+    if delta > 0 and base:
+        free_base = max(0, base - (previous - covered))
+        cutoff = next_limited_reset_at(now)
+        for package in await _packages(db, subscription, now, lock=True):
+            if _as_utc(package.created_at) > now:
+                continue
+            if _as_utc(package.expires_at) >= cutoff and free_base:
+                delta -= min(delta, free_base)
+                free_base = 0
+            debit = min(delta, _remaining(package))
+            package.spent_bytes += debit
+            covered += debit
+            delta -= debit
+            if not delta:
+                break
+    subscription.limited_package_used_bytes = covered
+    subscription.limited_traffic_used_gb = total / GB_IN_BYTES
+
+
+async def charge_limited_package(db, user, subscription, tariff, gb, price, description, *, revision=None) -> bool:
+    """Caller holds the wallet lock. Commit package, debit and payment history together."""
+    await db.refresh(subscription, ['tariff_id', 'user_id', 'status', 'end_date'], with_for_update=True)
+    if (
+        subscription.user_id != user.id
+        or subscription.tariff_id != tariff.id
+        or subscription.status not in ('active', 'trial')
+        or subscription.end_date <= datetime.now(UTC)
+        or not get_limited_squad_uuids(tariff)
+        or not get_limited_base_traffic_gb(tariff)
+        or not settings.is_traffic_topup_enabled()
+        or gb <= 0
+        or price < 0
+        or getattr(user, 'restriction_subscription', False)
+    ):
+        return False
+    if revision and await db.scalar(
+        select(LimitedCompanionTrafficPurchase.id).where(
+            LimitedCompanionTrafficPurchase.limited_cart_revision == revision
         )
-    )
-    return sum(result.scalars().all())
+    ):
+        return False
+    payment = await _limited_payment(db, user, price, description)
+    if payment is None:
+        return False
+    await add_limited_traffic_purchase(db, subscription, gb, revision=revision)
+    await _after_limited_payment(db, payment)
+    return True
 
 
-async def add_limited_traffic_purchase(db: AsyncSession, subscription: Subscription, gb: int) -> None:
+async def add_limited_traffic_purchase(
+    db: AsyncSession, subscription: Subscription, gb: int, *, revision: str | None = None
+) -> None:
     """Регистрирует докупку LIMITED-пула с истечением через 30 дней.
 
     Аналог ``crud.subscription.add_limited_companion_traffic`` — тот же
@@ -341,13 +427,14 @@ async def add_limited_traffic_purchase(db: AsyncSession, subscription: Subscript
         LimitedCompanionTrafficPurchase(
             subscription_id=subscription.id,
             traffic_gb=gb,
+            limited_cart_revision=revision,
             expires_at=now + timedelta(days=30),
         )
     )
     await db.commit()
 
 
-async def remove_limited_traffic_purchase(db: AsyncSession, subscription: Subscription, gb: int) -> int:
+async def remove_limited_traffic_purchase(db: AsyncSession, subscription: Subscription, gb: int) -> float:
     """Списывает докупленный LIMITED-пул, не трогая базу тарифа.
 
     Симметрична ``add_limited_traffic_purchase`` — гасит активные докупки
@@ -359,49 +446,71 @@ async def remove_limited_traffic_purchase(db: AsyncSession, subscription: Subscr
     if gb <= 0:
         return 0
 
-    now = datetime.now(UTC)
-    rows = (
-        (
-            await db.execute(
-                select(LimitedCompanionTrafficPurchase)
-                .where(
-                    LimitedCompanionTrafficPurchase.subscription_id == subscription.id,
-                    LimitedCompanionTrafficPurchase.expires_at > now,
-                )
-                .order_by(LimitedCompanionTrafficPurchase.expires_at.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-
-    remaining = gb
-    removed = 0
-    for purchase in rows:
-        if remaining <= 0:
+    await db.refresh(subscription, ['id'], with_for_update=True)
+    remaining = gb * GB_IN_BYTES
+    for purchase in await _packages(db, subscription, datetime.now(UTC), lock=True):
+        debit = min(remaining, _remaining(purchase))
+        purchase.spent_bytes += debit
+        remaining -= debit
+        if not remaining:
             break
-        if purchase.traffic_gb <= remaining:
-            remaining -= purchase.traffic_gb
-            removed += purchase.traffic_gb
-            await db.delete(purchase)
-        else:
-            purchase.traffic_gb -= remaining
-            removed += remaining
-            remaining = 0
-
     await db.commit()
-    return removed
+    return gb - remaining / GB_IN_BYTES
 
 
 async def get_effective_limited_traffic_limit_gb(
     db: AsyncSession, subscription: Subscription, tariff: Tariff | None
-) -> int:
+) -> float:
     """База тарифа + активные докупки. 0 = безлимит (либо механика выключена)."""
     base_gb = get_limited_base_traffic_gb(tariff)
     if base_gb <= 0:
         return 0
     purchased_gb = await get_active_limited_traffic_purchases_gb(db, subscription)
-    return base_gb + purchased_gb
+    # Расход отображается целиком. Уже оплаченные байты текущего окна
+    # остаются в знаменателе даже после окончания срока пакета.
+    covered = (getattr(subscription, 'limited_package_used_bytes', None) or 0) / GB_IN_BYTES
+    return base_gb + covered + purchased_gb
+
+
+def limited_display_usage(subscription, tariff) -> float:
+    """Уменьшение базы при смене тарифа не должно списывать остаток оплаченных пакетов."""
+    used = getattr(subscription, 'limited_traffic_used_gb', 0) or 0.0
+    base = get_limited_base_traffic_gb(tariff)
+    if base and getattr(subscription, 'limited_package_used_bytes', None) is not None:
+        return min(used, base + subscription.limited_package_used_bytes / GB_IN_BYTES)
+    return used
+
+
+async def limited_remainders(db, subscriptions) -> dict[int, float]:
+    """Один запрос на весь список подписок в меню бота."""
+    result = {}
+    for sub in subscriptions:
+        tariff = getattr(sub, 'tariff', None)
+        base = get_limited_base_traffic_gb(tariff)
+        if base > 0:
+            covered = (sub.limited_package_used_bytes or 0) / GB_IN_BYTES
+            result[sub.id] = max(0, base + covered - limited_display_usage(sub, tariff))
+    if result:
+        purchase = LimitedCompanionTrafficPurchase
+        rows = await db.scalars(
+            select(purchase).where(purchase.subscription_id.in_(result.keys()), purchase.expires_at > datetime.now(UTC))
+        )
+        for package in rows:
+            result[package.subscription_id] += _remaining(package) / GB_IN_BYTES
+    return result
+
+
+async def limited_switch_preview(db, subscription, current_tariff, new_tariff) -> dict:
+    """Прогноз по последнему замеру, без изменения лимита или даты покупки."""
+    if not get_limited_squad_uuids(new_tariff):
+        return {'limited_available': False} if get_limited_squad_uuids(current_tariff) else {}
+    if not get_limited_base_traffic_gb(new_tariff):
+        return {'limited_available': True, 'limited_unlimited': True}
+    limit = await get_effective_limited_traffic_limit_gb(db, subscription, new_tariff)
+    return {
+        'limited_available': True,
+        'limited_remaining_gb': max(0, limit - limited_display_usage(subscription, new_tariff)),
+    }
 
 
 async def resolve_limited_node_uuids(api, squad_uuids: list[str]) -> list[str]:
@@ -443,14 +552,14 @@ async def fetch_limited_used_bytes(
     if not node_uuids:
         return None
     totals = await _pool_totals(api, node_uuids, start_date, end_date)
-    return None if totals is None else totals.get(panel_user_id, 0)
+    return None if totals is None else sum(totals.get(panel_user_id, {}).values())
 
 
-async def _pool_totals(api, node_uuids: list[str], start: str, end: str) -> dict[int, int] | None:
+async def _pool_totals(api, node_uuids: list[str], start: str, end: str) -> dict[int, dict[str, int]] | None:
     try:
         usage = await api.get_bandwidth_stats_nodes_usage(node_uuids, start, end)
         remaining = set(node_uuids)
-        totals: dict[int, int] = {}
+        totals: dict[int, dict[str, int]] = {}
         for node in usage['nodes']:
             remaining.remove(node['uuid'])
             for row in node['users']:
@@ -458,7 +567,8 @@ async def _pool_totals(api, node_uuids: list[str], start: str, end: str) -> dict
                 amount = int(row['totalBytes'])
                 if amount < 0:
                     raise ValueError('Negative LIMITED usage')
-                totals[uid] = totals.get(uid, 0) + amount
+                by_node = totals.setdefault(uid, {})
+                by_node[node['uuid']] = by_node.get(node['uuid'], 0) + amount
         if remaining:
             raise ValueError('Incomplete LIMITED node statistics')
         return totals
@@ -472,9 +582,13 @@ class LimitedUsageBatch:
 
     def __init__(self) -> None:
         self._nodes: dict[tuple[str, ...], list[str]] = {}
-        self._totals: dict[tuple[tuple[str, ...], str, str], tuple[float, dict[int, int]]] = {}
+        self._totals: dict[tuple[tuple[str, ...], str, str], tuple[float, dict[int, dict[str, int]]]] = {}
 
     async def used_bytes(self, api, squads: list[str], uid: int, start: str, end: str) -> int | None:
+        values = await self.node_bytes(api, squads, uid, start, end)
+        return None if values is None else sum(values.values())
+
+    async def node_bytes(self, api, squads: list[str], uid: int, start: str, end: str) -> dict[str, int] | None:
         pool = tuple(sorted(squads))
         if pool not in self._nodes:
             nodes = await resolve_limited_node_uuids(api, squads)
@@ -489,7 +603,7 @@ class LimitedUsageBatch:
                 return None
             snapshot = (monotonic(), totals)
             self._totals[key] = snapshot
-        return snapshot[1].get(uid, 0)
+        return snapshot[1].get(uid, {})
 
 
 async def refresh_limited_traffic_usage(
@@ -500,6 +614,7 @@ async def refresh_limited_traffic_usage(
     user,
     *,
     batch: LimitedUsageBatch | None = None,
+    commit: bool = True,
 ) -> float | None:
     """Пересчитывает и сохраняет ``subscription.limited_traffic_used_gb``.
 
@@ -518,18 +633,21 @@ async def refresh_limited_traffic_usage(
 
     now = datetime.now(UTC)
     window_start, offset_bytes = limited_usage_window(subscription, now)
-    used_bytes = await (batch or LimitedUsageBatch()).used_bytes(
-        api, squad_uuids, panel_user_id, window_start.isoformat(), now.date().isoformat()
-    )
-    if used_bytes is None:
+    reset_at = subscription.limited_traffic_reset_at
+    batch = batch or LimitedUsageBatch()
+    nodes = await batch.node_bytes(api, squad_uuids, panel_user_id, window_start.isoformat(), now.date().isoformat())
+    if nodes is None:
         return None
-    used_gb = max(0, used_bytes - offset_bytes) / GB_IN_BYTES
 
     # При продлении и запоздалой статистике расход не убывает. Только новый
     # месяц или явный сброс LIMITED открывает новое окно.
     await db.refresh(
         subscription,
         [
+            'tariff_id',
+            'remnawave_id',
+            'limited_package_used_bytes',
+            'limited_node_bytes',
             'limited_usage_start',
             'limited_traffic_used_gb',
             'limited_traffic_reset_at',
@@ -537,20 +655,57 @@ async def refresh_limited_traffic_usage(
         ],
         with_for_update=True,
     )
-    if limited_usage_window(subscription, datetime.now(UTC)) != (window_start, offset_bytes):
-        await db.commit()
+    if (
+        subscription.tariff_id != tariff.id
+        or resolve_main_panel_user_id(subscription, user) != panel_user_id
+        or subscription.limited_traffic_reset_at != reset_at
+        or limited_usage_window(subscription, datetime.now(UTC)) != (window_start, offset_bytes)
+    ):
+        if commit:
+            await db.commit()
         return None
-    if subscription.limited_usage_start is None or subscription.limited_usage_start >= month_start(now):
-        used_gb = max(used_gb, subscription.limited_traffic_used_gb or 0.0)
+
+    if subscription.limited_usage_start and subscription.limited_usage_start < month_start(now):
+        # Закрываем предыдущий месяц перед переносом остатка. Между последним
+        # замером и полуночью пользователь мог израсходовать ещё часть пакета.
+        if await get_active_limited_traffic_purchases_gb(db, subscription):
+            last = datetime.combine(month_start(now), datetime.min.time(), tzinfo=UTC) - timedelta(microseconds=1)
+            old_start, old_offset = limited_usage_window(subscription, last)
+            final_nodes = await batch.node_bytes(
+                api, squad_uuids, panel_user_id, old_start.isoformat(), last.date().isoformat()
+            )
+            if final_nodes is None:
+                if commit:
+                    await db.commit()
+                return None
+            previous = _total_bytes(subscription, final_nodes, old_offset)
+            await _allocate_usage(db, subscription, tariff, previous, last)
+            await db.flush()
+        subscription.limited_node_bytes = None
+        subscription.limited_package_used_bytes = 0
+        subscription.limited_traffic_used_gb = 0
+    total = _total_bytes(subscription, nodes, offset_bytes)
     subscription.limited_usage_start = window_start
-    subscription.limited_traffic_used_gb = used_gb
-    await db.flush((subscription,))
-    await db.commit()
-    return used_gb
+    await _allocate_usage(db, subscription, tariff, total, now)
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
+    return total / GB_IN_BYTES
+
+
+def _total_bytes(subscription, nodes, offset_bytes):
+    # Один и тот же узел в двух тарифах учитывается один раз. При смене
+    # пула уже накопленный расход старых узлов остаётся до конца окна.
+    history = dict(subscription.limited_node_bytes or {})
+    for node, amount in nodes.items():
+        history[node] = max(history.get(node, 0), amount)
+    subscription.limited_node_bytes = history
+    return max(sum(history.values()) - offset_bytes, round((subscription.limited_traffic_used_gb or 0) * GB_IN_BYTES))
 
 
 async def push_limited_traffic_usage(
-    subscription: Subscription, user, used_gb: float, limit_gb: int, *, is_trial: bool = False
+    subscription: Subscription, user, used_gb: float, limit_gb: float, *, is_trial: bool = False
 ) -> None:
     """Публикует usage LIMITED-пула на сторону панели (``subscription-merger``).
 
@@ -678,7 +833,14 @@ async def sync_limited_squad_state(
     # другая сессия могла исчерпать квоту или сменить тариф.
     await db.refresh(
         subscription,
-        ['tariff_id', 'remnawave_id', 'connected_squads', 'limited_squad_active', 'limited_traffic_used_gb'],
+        [
+            'tariff_id',
+            'remnawave_id',
+            'connected_squads',
+            'limited_squad_active',
+            'limited_traffic_used_gb',
+            'limited_package_used_bytes',
+        ],
         with_for_update=True,
     )
     if subscription.tariff_id != tariff.id or resolve_main_panel_user_id(subscription, user) != panel_user_id:
@@ -686,7 +848,7 @@ async def sync_limited_squad_state(
         return None
 
     effective_limit_gb = await get_effective_limited_traffic_limit_gb(db, subscription, tariff)
-    used_gb = subscription.limited_traffic_used_gb or 0.0
+    used_gb = limited_display_usage(subscription, tariff)
 
     # 0 = безлимит (условность, унаследованная от companion-версии — база
     # тарифа 0 означает «лимит не задан», а не «доступ закрыт»).
@@ -734,7 +896,7 @@ async def process_limited_traffic(
     await push_limited_traffic_usage(
         subscription,
         user,
-        subscription.limited_traffic_used_gb or 0.0,
+        limited_display_usage(subscription, tariff),
         limit_gb,
         is_trial=bool(subscription.is_trial),
     )

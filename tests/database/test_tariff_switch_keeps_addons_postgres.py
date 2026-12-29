@@ -315,3 +315,37 @@ async def test_switch_with_a_new_period_charges_what_it_shows(postgres_database,
         assert (await db.get(User, 1, populate_existing=True)).balance_kopeks == 100000 - 66000
         payment = await db.scalar(select(Transaction.amount_kopeks))
         assert payment == -66000
+
+
+@pytest.mark.parametrize('balance', [0, 100000])
+async def test_daily_to_daily_keeps_paid_time_and_balance(postgres_database, monkeypatch, balance):
+    async with stand(postgres_database, monkeypatch) as (db, now):
+        _quiet_panel(monkeypatch)
+        user = await db.get(User, 1)
+        user.balance_kopeks = balance
+        sub = await db.get(Subscription, 10)
+        db.add(_tariff(5, traffic=50, is_daily=True, daily_price_kopeks=800, period_prices={}))
+        await db.flush()
+        sub.tariff_id = 5
+        sub.last_daily_charge_at = now - timedelta(hours=18)
+        sub.end_date = now + timedelta(hours=6)
+        await db.commit()
+        monkeypatch.setattr(tp, '_resolve_switch_subscription', AsyncMock(return_value=(sub, 10)))
+        preview = _callback('instant_sw_preview:4')
+        if balance:
+            old = _callback('daily_tariff_switch_confirm:4:old')
+            await tp.confirm_daily_tariff_switch(old, user, db, _state())
+            assert 'Сейчас списания не будет' in old.message.edit_text.await_args.args[0]
+            assert sub.tariff_id == 5
+            await tp.preview_instant_switch(preview, user, db, _state())
+        else:
+            preview = _callback('tariff_sw_select:4')
+            await tp.select_tariff_switch(preview, user, db, _state())
+        assert 'Сейчас списания не будет' in preview.message.edit_text.await_args.args[0]
+        button = preview.message.edit_text.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
+        await tp.confirm_instant_switch(_callback(button), user, db, _state())
+        sub = await db.get(Subscription, 10, populate_existing=True)
+        assert sub.tariff_id == 4
+        assert sub.end_date == now + timedelta(hours=6)
+        assert sub.last_daily_charge_at == now - timedelta(hours=18)
+        assert (await db.get(User, 1, populate_existing=True)).balance_kopeks == balance
