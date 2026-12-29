@@ -217,7 +217,8 @@ if 'yookassa' not in sys.modules:
 def _drop_shared_remnawave_sessions() -> None:
     from app.external.remnawave_api import RemnaWaveAPI
 
-    for session, _loop in RemnaWaveAPI._shared_sessions.values():
+    for entry in RemnaWaveAPI._shared_sessions.values():
+        session = entry.session
         if not session.closed:
             # Loop теста уже закрыт — закрыть транспорты нельзя, только отвязать коннектор.
             session.detach()

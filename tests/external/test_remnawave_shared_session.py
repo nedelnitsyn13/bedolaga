@@ -208,3 +208,29 @@ def test_main_shutdown_closes_shared_sessions():
 def _restore_timeouts(monkeypatch):
     monkeypatch.setattr(settings, 'REMNAWAVE_API_TOTAL_TIMEOUT', settings.REMNAWAVE_API_TOTAL_TIMEOUT)
     monkeypatch.setattr(settings, 'REMNAWAVE_API_CONNECT_TIMEOUT', settings.REMNAWAVE_API_CONNECT_TIMEOUT)
+
+
+async def test_limited_monitor_can_still_request_after_another_client_enters():
+    async def stats(_request):
+        return web.json_response({'response': {'ok': True}})
+
+    app = web.Application()
+    app.router.add_get('/api/system/stats', stats)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        url = f'http://127.0.0.1:{runner.addresses[0][1]}'
+        async with _api(url) as monitor:
+            async with _api(url) as peer:
+                assert peer.session is monitor.session
+                async with _api(url, 'different-key') as other:
+                    assert other.session is not monitor.session
+            result = await monitor._make_request('GET', '/api/system/stats')
+            assert result['response']['ok']
+        assert monitor.session.closed
+        assert not other.session.closed
+    finally:
+        await RemnaWaveAPI.close_shared_sessions()
+        await runner.cleanup()

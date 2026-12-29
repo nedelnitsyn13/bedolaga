@@ -424,6 +424,13 @@ def _request_timeout() -> aiohttp.ClientTimeout:
     )
 
 
+@dataclass
+class _PanelSession:
+    session: aiohttp.ClientSession
+    loop: asyncio.AbstractEventLoop
+    users: int = 0
+
+
 class RemnaWaveAPI:
     # Remnawave 2.8.0 удалил POST /api/system/tools/happ/encrypt (панель теперь
     # генерирует crypt-ссылки на клиенте своего subpage). Клиент создаётся на каждый
@@ -451,12 +458,9 @@ class RemnaWaveAPI:
     # Моменты последних запросов процесса — окно собственного темпа (см. PACE_WINDOW_SECONDS).
     _request_times: ClassVar[deque[float]] = deque()
     _pace_clock = staticmethod(time.monotonic)
-    # Общая HTTP-сессия процесса: ключ — конфигурация панели (base_url и учётные данные),
-    # значение — сессия и event loop, на котором она создана. Без переиспользования каждый
-    # вызов панели выполнял TLS-handshake заново и разгонял рост RSS у `rw-api` под HTTPS.
-    # Сессия годна только на своём loop: на другом (тесты, asyncio.run в скриптах) она
-    # пересоздаётся. Живёт одна запись — при смене URL или ключа старая сессия закрывается.
-    _shared_sessions: ClassVar[dict[tuple, tuple[aiohttp.ClientSession, asyncio.AbstractEventLoop]]] = {}
+    # Ключ включает loop и конфигурацию панели. Последняя открытая сессия
+    # остаётся для повторного использования, остальные живут до выхода всех клиентов.
+    _shared_sessions: ClassVar[dict[tuple, _PanelSession]] = {}
 
     @classmethod
     def _throttle(cls, delay: float) -> None:
@@ -614,24 +618,6 @@ class RemnaWaveAPI:
 
         return aiohttp.ClientSession(**session_kwargs)
 
-    async def _get_or_create_session(self) -> aiohttp.ClientSession:
-        loop = asyncio.get_running_loop()
-        key = self._session_cache_key()
-        shared = RemnaWaveAPI._shared_sessions
-        entry = shared.get(key)
-        if entry is not None and entry[1] is loop and not entry[0].closed:
-            return entry[0]
-
-        # Проверка и вставка без await между ними — атомарны в пределах loop, лок не нужен.
-        session = self._build_session()
-        outdated = list(shared.values())
-        shared.clear()
-        shared[key] = (session, loop)
-
-        for old_session, old_loop in outdated:
-            await RemnaWaveAPI._dispose_session(old_session, old_loop)
-        return session
-
     @staticmethod
     async def _dispose_session(session: aiohttp.ClientSession, session_loop: asyncio.AbstractEventLoop) -> None:
         if session.closed:
@@ -651,20 +637,39 @@ class RemnaWaveAPI:
         """Закрыть все общие HTTP-сессии. Вызывается при завершении процесса (main.py)."""
         entries = list(cls._shared_sessions.values())
         cls._shared_sessions.clear()
-        for session, session_loop in entries:
-            await cls._dispose_session(session, session_loop)
+        for entry in entries:
+            await cls._dispose_session(entry.session, entry.loop)
 
     async def __aenter__(self):
-        self.session = await self._get_or_create_session()
+        # Между выбором сессии и увеличением счётчика нет await.
+        loop = asyncio.get_running_loop()
+        key = (loop, self._session_cache_key())
+        shared = RemnaWaveAPI._shared_sessions
+        entry = shared.get(key)
+        if entry is None or entry.session.closed:
+            entry = _PanelSession(self._build_session(), loop)
+            shared.pop(key, None)
+            shared[key] = entry
+        entry.users += 1
+        self.session = entry.session
         self.authenticated = True
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        # Сессия общая на процесс: не закрываем и не отвязываем. Один инстанс может быть
-        # в нескольких перекрывающихся `async with` (SubscriptionService.get_api_client),
-        # и выход внутреннего блока не должен ломать внешний. После close_shared_sessions()
-        # поздний запрос упадёт явно — сессия уже закрыта.
-        return None
+        shared = RemnaWaveAPI._shared_sessions
+        if not shared:
+            return
+        latest = next(reversed(shared))
+        # Сначала убрать устаревшие записи из кэша, затем ждать закрытия.
+        # Параллельный вход не должен получить уже закрывающуюся сессию.
+        outdated = []
+        for key, entry in list(shared.items()):
+            if entry.session is self.session:
+                entry.users -= 1
+            if key != latest and entry.users == 0:
+                outdated.append(shared.pop(key))
+        for entry in outdated:
+            await self._dispose_session(entry.session, entry.loop)
 
     async def _make_request(
         self,
