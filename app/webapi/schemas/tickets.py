@@ -13,7 +13,7 @@ class TicketMediaItemResponse(BaseModel):
 
 class TicketMessageResponse(BaseModel):
     id: int
-    user_id: int
+    user_id: int | None
     message_text: str
     is_from_admin: bool
     has_media: bool
@@ -26,7 +26,7 @@ class TicketMessageResponse(BaseModel):
 
 class TicketResponse(BaseModel):
     id: int
-    user_id: int
+    user_id: int | None
     title: str
     status: str
     priority: str

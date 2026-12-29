@@ -82,6 +82,7 @@ class AdminTicketDetailResponse(BaseModel):
     closed_at: datetime | None = None
     is_reply_blocked: bool = False
     user: AdminTicketUserInfo | None = None
+    guest_email: str | None = None
     messages: list[TicketMessageResponse] = []
     source: str | None = None
     csat_rating: int | None = None
@@ -462,6 +463,7 @@ async def get_ticket_detail(
         is_reply_blocked=ticket.is_reply_blocked if hasattr(ticket, 'is_reply_blocked') else False,
         user=user_info,
         messages=messages_response,
+        guest_email=ticket.guest_email if ticket.source == 'guest' else None,
         source=ticket.source,
         csat_rating=ticket.csat_rating,
         csat_requested=ticket.csat_requested_at is not None,
@@ -547,6 +549,12 @@ async def reply_to_ticket(
         )
     except Exception as error:
         logger.warning('Failed to emit ticket.message_added (admin) from cabinet', error=error)
+
+    if ticket.source == 'guest':
+        from app.services.guest_ticket_email import notify_guest
+
+        await notify_guest(ticket)
+        return _message_to_response(message)
 
     # Try to notify user via Telegram
     try:
@@ -655,6 +663,7 @@ async def update_ticket_status(
         is_reply_blocked=ticket.is_reply_blocked if hasattr(ticket, 'is_reply_blocked') else False,
         user=user_info,
         messages=messages_response,
+        guest_email=ticket.guest_email if ticket.source == 'guest' else None,
         source=ticket.source,
         csat_rating=ticket.csat_rating,
         csat_requested=ticket.csat_requested_at is not None,
@@ -714,6 +723,7 @@ async def update_ticket_priority(
         is_reply_blocked=ticket.is_reply_blocked if hasattr(ticket, 'is_reply_blocked') else False,
         user=user_info,
         messages=messages_response,
+        guest_email=ticket.guest_email if ticket.source == 'guest' else None,
         source=ticket.source,
         csat_rating=ticket.csat_rating,
         csat_requested=ticket.csat_requested_at is not None,

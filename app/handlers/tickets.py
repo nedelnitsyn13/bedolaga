@@ -1011,10 +1011,10 @@ async def notify_admins_about_new_ticket(ticket: Ticket, db: AsyncSession):
             title = title[:57] + '...'
 
         try:
-            user = await get_user_by_id(db, ticket.user_id)
+            user = await get_user_by_id(db, ticket.user_id) if ticket.user_id else None
         except Exception:
             user = None
-        full_name = html.escape(user.full_name or '') if user else 'Unknown'
+        full_name = html.escape(user.full_name or '') if user else ('Гость' if ticket.source == 'guest' else 'Unknown')
         telegram_id_display = (user.telegram_id or user.email or f'#{user.id}') if user else '—'
         username_display = format_username_link(user.username if user else None, 'отсутствует')
 
@@ -1092,10 +1092,10 @@ async def notify_admins_about_ticket_reply(
             title = title[:57] + '...'
 
         try:
-            user = await get_user_by_id(db, ticket.user_id)
+            user = await get_user_by_id(db, ticket.user_id) if ticket.user_id else None
         except Exception:
             user = None
-        full_name = html.escape(user.full_name or '') if user else 'Unknown'
+        full_name = html.escape(user.full_name or '') if user else ('Гость' if ticket.source == 'guest' else 'Unknown')
         telegram_id_display = (user.telegram_id or user.email or f'#{user.id}') if user else '—'
         username_display = format_username_link(user.username if user else None, 'отсутствует')
 

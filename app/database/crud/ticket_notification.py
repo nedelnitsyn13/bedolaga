@@ -27,7 +27,7 @@ class TicketNotificationCRUD:
     async def create(
         db: AsyncSession,
         ticket_id: int,
-        user_id: int,
+        user_id: int | None,
         notification_type: str,
         message: str | None = None,
         is_for_admin: bool = False,
@@ -220,7 +220,7 @@ class TicketNotificationCRUD:
         """Create notification for user about admin reply."""
         from app.services.support_settings_service import SupportSettingsService
 
-        if not SupportSettingsService.get_cabinet_user_notifications_enabled():
+        if ticket.user_id is None or not SupportSettingsService.get_cabinet_user_notifications_enabled():
             return None
 
         preview = (reply_preview or '').strip()[:100]

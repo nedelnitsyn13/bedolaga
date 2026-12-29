@@ -116,6 +116,8 @@ async def request_csat(ticket_id: int) -> bool:
         if ticket.csat_requested_at is not None or ticket.csat_rating is not None:
             return False  # один раз на тикет: повторное закрытие не спамит
 
+        if getattr(ticket, 'source', None) == 'guest':
+            return False
         source = effective_source(ticket)
         user = ticket.user
         ticket.csat_requested_at = datetime.now(UTC)

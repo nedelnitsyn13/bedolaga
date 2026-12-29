@@ -369,6 +369,9 @@
 - `app/cabinet/routes/gift.py` — Python-модуль
   Классы: нет
   Функции: `get_gift_config` — Get gift subscription configuration: tariffs, payment methods, balance., `create_gift_purchase` — Create a gift subscription purchase from the cabinet., `get_pending_gifts` — Get pending gift purchases that the current user can activate., `get_gift_purchase_status` — Get the status of a cabinet gift purchase., `get_sent_gifts` — Get all gifts the current user has sent., `get_received_gifts` — Get all gifts the current user has received., `activate_gift_by_code` — Activate a gift subscription by its code (token).
+- `app/cabinet/routes/guest_tickets.py` — Python-модуль
+  Классы: `NewTicket`, `Access`, `Reply`
+  Функции: `digest`, `create_guest_ticket`, `read_guest_ticket`, `reply_guest_ticket`
 - `app/cabinet/routes/info.py` — Python-модуль
   Классы: `FaqPageResponse`, `RulesResponse`, `PrivacyPolicyResponse`, `PublicOfferResponse`, `RecurrentPaymentsResponse`, `ServiceInfoResponse`, `SupportConfigResponse`, `InfoVisibilityResponse`, `LegalConsentConfigResponse`
   Функции: `get_faq_pages` — Get list of FAQ pages., `get_faq_page` — Get a specific FAQ page by ID., `get_rules` — Get service rules - uses same function as bot., `get_privacy_policy` — Get privacy policy., `get_public_offer` — Get public offer., `get_recurrent_payments` — Get recurring-payments terms document., `get_service_info` — Get general service information., `get_available_languages` — Get list of available languages., `get_user_language` — Get current user's language., `update_user_language` — Update user's language preference., `get_support_config` — Get support/tickets configuration for cabinet., `get_legal_consent_config` — Нужны ли новому пользователю галочки «ознакомлен» и с чем именно., `get_info_visibility`
@@ -1708,6 +1711,9 @@
 - `app/services/guest_purchase_service.py` — Python-модуль
   Классы: `GuestPurchaseLoginRequiredError`, `GuestPurchaseError` (1 методов), `GuestPurchaseRefundedError` (2 методов), `TariffChoiceRequiredError` (2 методов)
   Функции: `is_delivered_to_existing_account` — Покупка (не подарок) зачислена на аккаунт, существовавший до неё., `email_belongs_to_unconfirmed_account` — Адрес записан на аккаунт, владелец которого ящик не подтверждал., `get_claimable_gift` — Resolve one still-activatable gift by full token or deep-link prefix., `is_fully_refunded` — Возвращена вся сумма покупки (решение владельца: частичный возврат не блокирует)., `is_closed_by_refund` — Покупка не состоялась, потому что деньги вернулись, а не потому, что оплата не прошла., `refuse_if_refunded` — Под блокировкой строки покупки: возвращённая целиком невыданная покупка закрывается., `require_tariff_choice` — Raise ``TariffChoiceRequiredError`` when a user-facing activation must ask first., `validate_and_calculate` — Validate tariff/period against landing config and return (tariff, price_kopeks)., `create_purchase` — Create a guest purchase record., `fulfill_purchase` — Fulfill a paid guest purchase by creating/extending the user account and subscription., `find_guest_purchase_user` — Find a guest-purchase user without mutating the account or session state., `evaluate_guest_purchase_registration` — Evaluate invite-only policy before a landing flow may mutate ``User``., `notify_owner_about_credited_purchase` — Сообщить владельцу, что на его аккаунт зачислена покупка с лендинга., `send_guest_notification` — Send notification for guest purchase delivery or activation requirement., `notify_gift_claim_available` — Best-effort: tell people a paid gift is waiting, with the CLAIM link., `fill_missing_delivery_links` — Copy the links once the queue has created the panel account of a purchase delivered during an outage., `activate_purchase` — Activate a PENDING_ACTIVATION purchase by replacing or creating a subscription., `retry_stuck_paid_purchases` — Retry fulfillment for purchases stuck in PAID status., `retry_stuck_pending_activation` — Retry activation for purchases stuck in PENDING_ACTIVATION status., `recover_stuck_pending_purchases` — Recover purchases stuck in PENDING by checking provider payment status.
+- `app/services/guest_ticket_email.py` — Python-модуль
+  Классы: нет
+  Функции: `notify_guest`
 - `app/services/jupiter_service.py` — Python-модуль
   Классы: `JupiterAPIError` (1 методов), `JupiterService` (19 методов)
   Функции: нет
@@ -3714,6 +3720,9 @@
 - `migrations/alembic/versions/0170_limited_usage_start.py` — Python-модуль
   Классы: нет
   Функции: `upgrade`, `downgrade`
+- `migrations/alembic/versions/0171_guest_tickets.py` — Python-модуль
+  Классы: нет
+  Функции: `upgrade`, `downgrade`
 
 ## scripts
 
@@ -4952,6 +4961,9 @@
 - `tests/database/test_guest_purchase_survives_panel_outage_postgres.py` — Python-модуль
   Классы: нет
   Функции: `panel_down`, `quiet`, `test_activation_keeps_the_paid_period`, `test_landing_delivery_is_not_repeated`, `test_links_of_a_gift_are_not_filled`
+- `tests/database/test_guest_tickets.py` — Python-модуль
+  Классы: нет
+  Функции: `test_guest_conversation`
 - `tests/database/test_info_page_display_mode.py` — Python-модуль
   Классы: нет
   Функции: `test_model_has_display_mode_column_with_both_default`, `test_crud_update_whitelist_includes_display_mode`, `test_create_request_accepts_valid_display_mode`, `test_create_request_defaults_to_both`, `test_update_request_rejects_invalid_display_mode`, `test_response_schemas_expose_display_mode`

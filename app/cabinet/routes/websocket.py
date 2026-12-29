@@ -156,7 +156,7 @@ async def notify_user_ticket_reply(user_id: int, ticket_id: int, message: str) -
     )
 
 
-async def notify_admins_new_ticket(ticket_id: int, title: str, user_id: int) -> None:
+async def notify_admins_new_ticket(ticket_id: int, title: str, user_id: int | None) -> None:
     """Уведомить админов о новом тикете."""
     await cabinet_ws_manager.send_to_admins(
         {
@@ -168,7 +168,7 @@ async def notify_admins_new_ticket(ticket_id: int, title: str, user_id: int) -> 
     )
 
 
-async def notify_admins_ticket_reply(ticket_id: int, message: str, user_id: int) -> None:
+async def notify_admins_ticket_reply(ticket_id: int, message: str, user_id: int | None) -> None:
     """Уведомить админов об ответе пользователя."""
     await cabinet_ws_manager.send_to_admins(
         {

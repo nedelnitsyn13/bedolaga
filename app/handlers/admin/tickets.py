@@ -92,6 +92,8 @@ async def show_admin_tickets(callback: types.CallbackQuery, db_user: User, db: A
     ticket_data = []
     for ticket in tickets:
         user_name = ticket.user.full_name if ticket.user else texts.t('ADMIN_TICKETS_UNKNOWN_USER')
+        if ticket.source == 'guest':
+            user_name = 'Гость'
         username = ticket.user.username if ticket.user else None
         telegram_id = ticket.user.telegram_id if ticket.user else None
         ticket_data.append(
@@ -216,6 +218,8 @@ async def view_admin_ticket(
     }.get(ticket.status, ticket.status)
 
     user_name = html.escape(ticket.user.full_name) if ticket.user else texts.t('ADMIN_TICKETS_UNKNOWN_USER')
+    if ticket.source == 'guest':
+        user_name = f'Гость (email не подтверждён) {html.escape(ticket.guest_email or "")}'
     telegram_id_display = (
         html.escape(str(ticket.user.telegram_id or ticket.user.email or f'#{ticket.user.id}')) if ticket.user else '—'
     )
@@ -1103,6 +1107,11 @@ async def _notify_ticket_reply_by_email(user: User, ticket: Ticket, reply_text: 
 async def notify_user_about_ticket_reply(bot: Bot, ticket: Ticket, reply_text: str, db: AsyncSession):
     """Уведомить пользователя о новом ответе в тикете"""
     try:
+        if getattr(ticket, 'source', None) == 'guest':
+            from app.services.guest_ticket_email import notify_guest
+
+            await notify_guest(ticket)
+            return
         # Respect runtime toggle for user ticket notifications
         try:
             if not SupportSettingsService.get_user_ticket_notifications_enabled():

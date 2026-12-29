@@ -61,6 +61,7 @@ from .branding import router as branding_router
 from .contests import router as contests_router
 from .coupon import router as coupon_router
 from .gift import router as gift_router
+from .guest_tickets import router as guest_tickets_router
 from .info import router as info_router
 from .info_pages import router as info_pages_router
 from .landing import router as landing_router
@@ -118,6 +119,7 @@ router.include_router(partner_application_router)
 router.include_router(withdrawal_router)
 # Notifications router MUST be before tickets router to avoid route conflict
 router.include_router(ticket_notifications_router)
+router.include_router(guest_tickets_router)
 router.include_router(tickets_router)
 router.include_router(promocode_router)
 router.include_router(activity_router)
