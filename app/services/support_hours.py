@@ -245,10 +245,10 @@ def _hour_label(hour: int) -> str:
 
 def format_estimate(texts, minutes: int) -> str:
     if minutes < 60:
-        return texts.t('SUPPORT_ETA_MINUTES', '~{minutes} мин').format(minutes=minutes)
+        return texts.t('SUPPORT_ETA_MINUTES').format(minutes=minutes)
     value = minutes / 60
     shown = f'{value:.1f}'.rstrip('0').rstrip('.').replace('.', ',')
-    return texts.t('SUPPORT_ETA_HOURS', '~{hours} ч').format(hours=shown)
+    return texts.t('SUPPORT_ETA_HOURS').format(hours=shown)
 
 
 def hours_line(texts, language: str | None, *, now: datetime | None = None) -> str:
@@ -256,13 +256,11 @@ def hours_line(texts, language: str | None, *, now: datetime | None = None) -> s
     hours = current_hours()
     if not hours.enabled:
         return ''
-    line = texts.t('SUPPORT_HOURS_LINE', '🕙 Поддержка работает с {start} до {end} ({tz})').format(
+    line = texts.t('SUPPORT_HOURS_LINE').format(
         start=_hour_label(hours.start), end=_hour_label(hours.end), tz=timezone_label(hours.tz, language, now)
     )
     if not is_open(hours, now or datetime.now(UTC)):
-        line += '\n' + texts.t(
-            'SUPPORT_CLOSED_NOW', 'Сейчас мы не на связи — тикет можно оставить, ответим после {start}.'
-        ).format(start=_hour_label(hours.start))
+        line += '\n' + texts.t('SUPPORT_CLOSED_NOW').format(start=_hour_label(hours.start))
     return line
 
 
@@ -270,7 +268,7 @@ def eta_line(texts, status: SupportStatus, language: str | None) -> str:
     """Строка для подтверждения тикета: когда примерно ответят."""
     eta = format_estimate(texts, status.reply_minutes)
     if status.open_now:
-        return texts.t('TICKET_ETA_OPEN', '⏱ Ответим примерно через {eta}.').format(eta=eta)
-    return texts.t(
-        'TICKET_ETA_CLOSED', '⏱ Сейчас поддержка не работает. Ответим после {start} ({tz}), обычно в течение {eta}.'
-    ).format(start=_hour_label(status.hours.start), tz=timezone_label(status.hours.tz, language), eta=eta)
+        return texts.t('TICKET_ETA_OPEN').format(eta=eta)
+    return texts.t('TICKET_ETA_CLOSED').format(
+        start=_hour_label(status.hours.start), tz=timezone_label(status.hours.tz, language), eta=eta
+    )

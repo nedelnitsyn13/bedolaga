@@ -98,7 +98,7 @@ async def _register(db: AsyncMock, store: AsyncMock, user: SimpleNamespace | Non
         s.enter_context(_auth('email_service.is_configured', MagicMock(return_value=True)))
         s.enter_context(_auth('email_service.send_email_change_code', MagicMock()))
         s.enter_context(_auth('get_rendered_override', AsyncMock(return_value=None)))
-        s.enter_context(_auth('hash_password', MagicMock(return_value='new-hash')))
+        s.enter_context(_auth('hash_password_async', AsyncMock(return_value='new-hash')))
         s.enter_context(_auth('store_email_merge_otp', store))
         return await register_email(
             request=EmailRegisterRequest(email=EMAIL, password='new-password'),

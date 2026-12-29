@@ -167,6 +167,8 @@ async def set_user_email(
     user.email_verified = False
     user.email_verified_at = None
     user.email_verification_source = None
+    user.password_reset_token = None
+    user.password_reset_expires = None
     # Незавершённая смена почты самим пользователем теряет смысл.
     user.email_change_new = None
     user.email_change_code = None

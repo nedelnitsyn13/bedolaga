@@ -138,6 +138,12 @@ async def test_instant_switch_allows_unowned_target(monkeypatch):
     sub = _source_sub()
     monkeypatch.setattr(tp, '_resolve_switch_subscription', AsyncMock(return_value=(sub, sub.id)))
 
+    # Учёт возвращает перечитанную подписку без автоплатежа HOT Pay.
+    # Пока ждали блокировку, параллельное нажатие уже выполнило смену.
+    refreshed = _source_sub()
+    refreshed.tariff_id = INSTANT_TARGET_TARIFF.id
+    prepare = AsyncMock(return_value=(refreshed, None))
+    monkeypatch.setattr('app.services.traffic_purchase_service.prepare_user_tariff_switch', prepare)
     lookup = AsyncMock(return_value=None)  # тариф свободен
     monkeypatch.setattr(sub_crud, 'get_subscription_by_user_and_tariff', lookup)
 
@@ -148,6 +154,8 @@ async def test_instant_switch_allows_unowned_target(monkeypatch):
     callback = _mk_callback(f'instant_sw_confirm:{INSTANT_TARGET_TARIFF.id}')
     await tp.confirm_instant_switch(callback, db_user, AsyncMock(), _mk_state())
 
+    prepare.assert_awaited_once()
+    callback.answer.assert_awaited_once_with(tp.get_texts(db_user.language).t('PAYMENT_BUTTON_USED'), show_alert=True)
     lock_spy.assert_awaited_once()  # дошли дальше guard'а
 
 

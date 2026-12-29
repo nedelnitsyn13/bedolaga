@@ -24,6 +24,7 @@ from app.database.models import (
     Subscription,
     SubscriptionStatus,
     Tariff,
+    TrafficPurchase,
     User,
     UserStatus,
     tariff_promo_groups,
@@ -35,6 +36,7 @@ TABLES = (
     User.__table__,
     Subscription.__table__,
     Tariff.__table__,
+    TrafficPurchase.__table__,
     PromoGroup.__table__,
     tariff_promo_groups,
 )
@@ -111,3 +113,12 @@ async def test_preview_uses_engine_price_with_extra_devices(monkeypatch):
         # а не показать «Подтверждение покупки» со 100 ₽ и «После оплаты: 0».
         assert 'Недостаточно средств' in rendered
         assert '150' in rendered
+
+
+def test_period_button_discount_counts_only_savings_on_the_plan():
+    from app.handlers.subscription.tariff_purchase import _period_price_text, format_price_kopeks
+
+    tariff = Tariff(period_prices={'30': 10000, '90': 24000}, device_limit=1, device_price_kopeks=10000)
+    assert _period_price_text(tariff, 90, None, 1) == f'{format_price_kopeks(24000)} −20%'
+    # The second device adds 300 ₽ at either rate. The same 60 ₽ now saves 10% of 600 ₽.
+    assert _period_price_text(tariff, 90, None, 2) == f'{format_price_kopeks(54000)} −10%'

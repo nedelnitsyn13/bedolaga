@@ -106,6 +106,10 @@ async def _user(db, user_id: int) -> User:
 @pytest.mark.asyncio
 async def test_admin_sets_email_and_link_goes_to_the_new_address(monkeypatch):
     async with _client(monkeypatch) as (http, db, sender):
+        user = await _user(db, 2)
+        user.password_reset_token = 'old-address-token'
+        user.password_reset_expires = user.created_at
+        await db.commit()
         response = await http.put('/cabinet/admin/users/2/email', json={'email': 'Ivan@Example.org'})
 
         assert response.status_code == 200, response.text
@@ -119,6 +123,8 @@ async def test_admin_sets_email_and_link_goes_to_the_new_address(monkeypatch):
         user = await _user(db, 2)
         assert user.email == 'ivan@example.org'
         assert user.email_verified is False
+        assert user.password_reset_token is None
+        assert user.password_reset_expires is None
         assert user.email_verification_token.startswith('adm_')
 
         assert sender.call_count == 1
