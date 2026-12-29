@@ -33,7 +33,7 @@ from app.database.database import AsyncSessionLocal
 from app.database.models import PaymentMethod, Subscription, Tariff, Transaction, TransactionType, User
 from app.localization.texts import Texts, get_texts
 from app.services.admin_notification_service import AdminNotificationService
-from app.services.panel_sync import reset_companion_devices, should_create_panel_account
+from app.services.panel_sync import should_create_panel_account
 from app.services.subscription_service import SubscriptionService
 from app.services.tariff_switch_policy import (
     TariffSwitchLimits,
@@ -4239,36 +4239,6 @@ async def confirm_tariff_switch(
 
         await finish_paid_sync(db, synced, retry, db_user, subscription, tariff)
 
-        # Гарантированный сброс устройств при смене тарифа
-        await db.refresh(db_user)
-        _reset_panel_id = (
-            subscription.remnawave_id
-            if settings.is_multi_tariff_enabled() and subscription.remnawave_id
-            else db_user.remnawave_id
-        )
-        if settings.is_multi_tariff_enabled() and not getattr(subscription, 'remnawave_id', None):
-            logger.warning(
-                'Multi-tariff: subscription missing remnawave_id, using user fallback',
-                subscription_id=getattr(subscription, 'id', None),
-            )
-        if _reset_panel_id:
-            try:
-                from app.services.remnawave_service import RemnaWaveService
-
-                service = RemnaWaveService()
-                async with service.get_api_client() as api:
-                    # reset_user_devices больше не бросает при отказе панели —
-                    # он ловит ошибку внутри и возвращает False. Без проверки
-                    # результата лог утверждал бы, что сброс прошёл, когда он
-                    # провалился, и старые HWID остались бы за новым лимитом.
-                    if await api.reset_user_devices(_reset_panel_id):
-                        logger.info('🔧 Сброшены устройства при смене тарифа для user_id', db_user_id=db_user.id)
-                    else:
-                        logger.error('Не удалось сбросить устройства при смене тарифа', db_user_id=db_user.id)
-                    await reset_companion_devices(api, subscription)
-            except Exception as e:
-                logger.error('Ошибка сброса устройств при смене тарифа', error=e)
-
         # Отправляем уведомление админу
         try:
             admin_notification_service = AdminNotificationService(callback.bot)
@@ -4575,40 +4545,6 @@ async def confirm_daily_tariff_switch(
             reset_traffic=reset_used_traffic,
             reset_reason='смена на суточный тариф',
         )
-
-        # Гарантированный сброс устройств при смене тарифа
-        await db.refresh(db_user)
-        _reset_panel_id_daily = (
-            subscription.remnawave_id
-            if settings.is_multi_tariff_enabled() and subscription.remnawave_id
-            else db_user.remnawave_id
-        )
-        if settings.is_multi_tariff_enabled() and not getattr(subscription, 'remnawave_id', None):
-            logger.warning(
-                'Multi-tariff: subscription missing remnawave_id, using user fallback',
-                subscription_id=getattr(subscription, 'id', None),
-            )
-        if _reset_panel_id_daily:
-            try:
-                from app.services.remnawave_service import RemnaWaveService
-
-                service = RemnaWaveService()
-                async with service.get_api_client() as api:
-                    # reset_user_devices больше не бросает при отказе панели —
-                    # он ловит ошибку внутри и возвращает False. Без проверки
-                    # результата лог утверждал бы, что сброс прошёл, когда он
-                    # провалился, и старые HWID остались бы за новым лимитом.
-                    if await api.reset_user_devices(_reset_panel_id_daily):
-                        logger.info(
-                            '🔧 Сброшены устройства при смене на суточный тариф для user_id', db_user_id=db_user.id
-                        )
-                    else:
-                        logger.error(
-                            'Не удалось сбросить устройства при смене на суточный тариф', db_user_id=db_user.id
-                        )
-                    await reset_companion_devices(api, subscription)
-            except Exception as e:
-                logger.error('Ошибка сброса устройств при смене тарифа', error=e)
 
         # Отправляем уведомление админу
         try:
@@ -5756,41 +5692,6 @@ async def confirm_instant_switch(
             logger.error('Ошибка обновления Remnawave при мгновенном переключении', error=e)
 
         await finish_paid_sync(db, synced, retry, db_user, subscription, new_tariff)
-
-        # Гарантированный сброс устройств при смене тарифа
-        _reset_panel_id_instant = (
-            subscription.remnawave_id
-            if settings.is_multi_tariff_enabled() and subscription.remnawave_id
-            else db_user.remnawave_id
-        )
-        if settings.is_multi_tariff_enabled() and not getattr(subscription, 'remnawave_id', None):
-            logger.warning(
-                'Multi-tariff: subscription missing remnawave_id, using user fallback',
-                subscription_id=getattr(subscription, 'id', None),
-            )
-        if _reset_panel_id_instant:
-            try:
-                from app.services.remnawave_service import RemnaWaveService
-
-                service = RemnaWaveService()
-                async with service.get_api_client() as api:
-                    # reset_user_devices больше не бросает при отказе панели —
-                    # он ловит ошибку внутри и возвращает False. Без проверки
-                    # результата лог утверждал бы, что сброс прошёл, когда он
-                    # провалился, и старые HWID остались бы за новым лимитом.
-                    if await api.reset_user_devices(_reset_panel_id_instant):
-                        logger.info(
-                            '🔧 Сброшены устройства при мгновенном переключении тарифа для user_id',
-                            db_user_id=db_user.id,
-                        )
-                    else:
-                        logger.error(
-                            'Не удалось сбросить устройства при мгновенном переключении тарифа',
-                            db_user_id=db_user.id,
-                        )
-                    await reset_companion_devices(api, subscription)
-            except Exception as e:
-                logger.error('Ошибка сброса устройств при переключении тарифа', error=e)
 
         await state.clear()
 

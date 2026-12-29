@@ -20,10 +20,8 @@ from app.database.crud.transaction import create_transaction
 from app.database.crud.user import subtract_user_balance
 from app.database.models import PaymentMethod, Subscription, TransactionType, User
 from app.localization.texts import get_texts
-from app.services.panel_sync import reset_companion_devices
 from app.services.pricing_engine import TariffSwitchPricingUnavailableError, pricing_engine
 from app.services.remnawave_retry_queue import finish_paid_sync
-from app.services.remnawave_service import RemnaWaveService
 from app.services.subscription_service import SubscriptionService
 from app.services.tariff_switch_policy import (
     apply_tariff_traffic_limit,
@@ -647,29 +645,6 @@ async def switch_tariff(
         logger.error('Failed to sync tariff switch with RemnaWave', error=e)
     await finish_paid_sync(db, synced, subscription, user, **sync)
 
-    # Reset all devices on tariff switch
-    devices_reset = False
-    _switch_panel_user_id = (
-        subscription.remnawave_id
-        if settings.is_multi_tariff_enabled() and subscription.remnawave_id
-        else user.remnawave_id
-    )
-    if _switch_panel_user_id:
-        try:
-            service = RemnaWaveService()
-            async with asyncio.timeout(REMNAWAVE_SYNC_TIMEOUT), service.get_api_client() as api:
-                # 3.0.0: сброс делается одним delete-all и исключений наружу не
-                # бросает — сбой панели приходит как False, поэтому флаг ставим
-                # по результату, а не по «не упало».
-                devices_reset = await api.reset_user_devices(_switch_panel_user_id)
-                if devices_reset:
-                    logger.info('Reset all devices for user on tariff switch', user_id=user.id)
-                else:
-                    logger.error('Failed to reset devices on tariff switch', user_id=user.id)
-                await reset_companion_devices(api, subscription)
-        except Exception as e:
-            logger.error('Failed to reset devices on tariff switch', error=e)
-
     await db.refresh(user)
     await db.refresh(subscription)
 
@@ -711,8 +686,7 @@ async def switch_tariff(
     accounting = await traffic_accounting_summary(db, subscription.id)
     response: dict[str, Any] = {
         'success': True,
-        'message': f"Switched from '{old_tariff_name}' to '{new_tariff.name}'"
-        + (' (devices reset)' if devices_reset else ''),
+        'message': f"Switched from '{old_tariff_name}' to '{new_tariff.name}'",
         'subscription': _subscription_to_response(subscription, user=user, traffic_accounting=accounting),
         'old_tariff_name': old_tariff_name,
         'new_tariff_id': new_tariff.id,

@@ -135,7 +135,6 @@ async def switch_context(monkeypatch, endpoint, target_limit, cost, reset_enable
     monkeypatch.setattr('app.services.subscription_service.SubscriptionService', Service)
     monkeypatch.setattr('app.services.traffic_purchase_service.SubscriptionService', Service)
     monkeypatch.setattr(cabinet, 'SubscriptionService', Service)
-    monkeypatch.setattr(cabinet, 'RemnaWaveService', Service)
     monkeypatch.setattr(miniapp, 'SubscriptionService', Service)
     async with database(monkeypatch) as db:
         user = await db.get(User, 1)

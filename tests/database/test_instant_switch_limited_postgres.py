@@ -130,6 +130,9 @@ async def test_switch_completes_grace_and_restores_new_tariff_on_panel(postgres_
         panel_user.happ_crypto_link = None
         api = FakeRemnawaveApi(panel_user)
         api.reset_user_devices = AsyncMock(return_value=True)
+        devices = [{'userId': 4242, 'hwid': hwid} for hwid in ('phone', 'laptop')]
+        api.get_user_devices_all = AsyncMock(return_value={'total': len(devices), 'devices': devices})
+        api.remove_device = AsyncMock(return_value=True)
         api.get_internal_squads = AsyncMock(return_value=[SimpleNamespace(uuid=REGULAR)])
 
         @asynccontextmanager
@@ -156,6 +159,8 @@ async def test_switch_completes_grace_and_restores_new_tariff_on_panel(postgres_
         assert source.status == 'active'
         assert source.traffic_used_gb == 150.03
         assert grace.state == 'completed'
+        api.reset_user_devices.assert_not_awaited()
+        api.remove_device.assert_not_awaited()
         assert panel_user.traffic_limit_bytes == 300 * GIB
         assert panel_user.expire_at == end
         assert panel_user.active_internal_squads == [{'uuid': REGULAR}]
